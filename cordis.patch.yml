@@ -1,0 +1,8 @@
+- insert:
+    - id: voice-enhance-settings
+      name: '@local/dsh-voice-enhance/settings'
+      config: {}
+    - id: voice-enhance
+      name: '@local/dsh-voice-enhance'
+    - id: voice-enhance-helper
+      name: '@local/dsh-voice-enhance/voice-helper'

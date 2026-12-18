@@ -1,0 +1,60 @@
+{
+  "name": "@local/dsh-voice-enhance",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Global voice input, speech recognition and floating macOS approvals for DeepSeek Harness sessions.",
+  "license": "MIT",
+  "repository": "https://github.com/baitouwuya/dsh-voice-enhance.git",
+  "homepage": "https://github.com/baitouwuya/dsh-voice-enhance#readme",
+  "bugs": {
+    "url": "https://github.com/baitouwuya/dsh-voice-enhance/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "macos",
+    "voice",
+    "mlx",
+    "qwen3-asr"
+  ],
+  "meta": {
+    "title": "Voice Enhance",
+    "description": "Push-to-talk and live approvals for all DeepSeek Harness sessions."
+  },
+  "exports": {
+    ".": "./lib/service.js",
+    "./settings": "./lib/settings.js",
+    "./voice-helper": "./lib/voice-helper.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "bin",
+    "native",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "build:native": "mkdir -p bin && swiftc -O native/VoiceCapture.swift native/VoiceApprovalCard.swift native/VoicePanel.swift native/VoiceMain.swift -framework AppKit -framework AVFoundation -framework CoreAudio -framework CoreGraphics -framework ApplicationServices -framework Foundation -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker native/VoiceInfo.plist -o bin/dsh-voice-widget-macos",
+    "test": "node --test test/*.test.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

@@ -1,0 +1,213 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createVoice } from '../lib/voice.js'
+
+function fixture(approvals) {
+  const settings = { enabled: true, autoSendVoice: true, sttProvider: 'sensevoice-local' }
+  const agent = { status: 'idle' }, listeners = {}, calls = [], sent = []
+  const provider = { id: 'sensevoice-local', preparation: { phase: 'standby' } }
+  const result = Promise.withResolvers()
+  const speechController = {
+    catalog: () => ({ providers: [{ id: 'deepseek-asr', preparation: { phase: 'ready' } }, provider] }),
+    transcribe: (...args) => { calls.push(args); return result.promise },
+  }
+  const sessions = {
+    current: () => agent,
+    target(a = agent) { if (a !== this.current()) throw new Error('changed'); return a },
+    send: (...args) => { sent.push(args); agent.status = 'running' },
+    stop: () => { agent.status = 'idle' },
+  }
+  const v = createVoice({ speechController, on: (k, fn) => { listeners[k] = fn } }, sessions, () => settings, approvals)
+  return { v, agent, settings, provider, speechController, sessions, listeners, calls, sent, result }
+}
+
+test('local-only readiness, PCM WAV header, release dispatch, timestamps and executing state', async () => {
+  const { v, provider, settings, calls, sent, result } = fixture()
+  provider.preparation.phase = 'unprepared'
+  assert.throws(v.begin, /unprepared/)
+  provider.preparation.phase = 'ready'
+  settings.enabled = false
+  assert.throws(v.begin, /disabled/)
+  settings.enabled = true
+  const id = v.begin()
+  assert.equal(v.snapshot().state, 'listening')
+  assert.throws(v.begin, /already/)
+  const job = v.submitAudioBuffer(id, [1, 2], 'pcm')
+  assert.equal(v.snapshot().state, 'transcribing')
+  assert.equal(calls[0][0].providerId, 'sensevoice-local')
+  const wav = Buffer.from(calls[0][0].audioBase64, 'base64')
+  assert.equal(wav.length, 46)
+  assert.equal(wav.toString('ascii', 0, 4), 'RIFF')
+  assert.equal(wav.readUInt32LE(24), 16000)
+  assert.equal(wav.readUInt32LE(40), 2)
+  result.resolve({ text: '  你好 ' })
+  await job
+  assert.equal(sent[0][1], '你好')
+  assert.equal(v.snapshot().state, 'executing')
+  assert.equal(v.snapshot().lastTranscript, '你好')
+  assert.ok(v.snapshot().lastTranscriptAt > 0)
+  v.stop()
+  assert.equal(v.snapshot().state, 'idle')
+})
+
+test('WAV passthrough, review once, steering remains until matching claim', async () => {
+  const { v, settings, calls, agent, listeners, sent, result } = fixture()
+  settings.autoSendVoice = false
+  agent.status = 'running'
+  result.resolve({ text: 'change' })
+  await v.submitAudioBuffer(v.begin(), Buffer.from('wav'))
+  assert.equal(calls[0][0].audioBase64, 'd2F2')
+  assert.equal(sent.length, 0)
+  assert.ok(v.snapshot().awaitingSend)
+  await v.sendReview()
+  await assert.rejects(v.sendReview(), /pending/)
+  const claim = rpcId => listeners['agent/inbox/claimed']({ agent, message: { source: { rpcId } } })
+  claim('other')
+  assert.equal(v.snapshot().state, 'steering')
+  claim(sent[0][3])
+  assert.equal(v.snapshot().state, 'executing')
+})
+
+test('Stop invalidates late capture, duplicate release and even an STT worker ignoring abort', async () => {
+  const { v, calls, sent, result } = fixture()
+  const old = v.begin()
+  v.stop()
+  const id = v.begin()
+  await v.submitAudioBuffer(old, [1])
+  const job = v.submitAudioBuffer(id, [1])
+  await v.submitAudioBuffer(id, [1])
+  assert.equal(calls.length, 1)
+  v.stop()
+  assert.ok(calls[0][1].aborted)
+  v.begin()
+  result.resolve({ text: 'too late' })
+  await job
+  assert.equal(v.snapshot().state, 'listening')
+  assert.equal(v.snapshot().lastTranscript, undefined)
+  assert.equal(sent.length, 0)
+})
+
+test('refuses retargeted or malformed recordings and surfaces transcription errors', async () => {
+  const { v, sessions, result, sent } = fixture()
+  await assert.rejects(v.submitAudioBuffer(v.begin(), [1], 'pcm'), /PCM16/)
+  assert.equal(v.snapshot().state, 'error')
+  const job = v.submitAudioBuffer(v.begin(), [1])
+  sessions.current = () => ({})
+  result.resolve({ text: 'wrong session' })
+  await assert.rejects(job, /changed/)
+  assert.equal(sent.length, 0)
+  const f = fixture()
+  f.result.reject(new Error('worker failed'))
+  await assert.rejects(f.v.submitAudioBuffer(f.v.begin(), [1]), /worker failed/)
+  assert.equal(f.v.snapshot().error, 'worker failed')
+})
+
+test('silent or empty transcription cancels quietly without entering error state', async () => {
+  const { v, result, sent, agent } = fixture()
+  result.resolve({ text: '   ' })
+  await v.submitAudioBuffer(v.begin(), Buffer.from('wav'))
+  assert.equal(sent.length, 0)
+  assert.equal(v.snapshot().state, 'idle')
+  assert.equal(v.snapshot().error, undefined)
+  assert.equal(v.snapshot().lastTranscript, undefined)
+
+  const f2 = fixture()
+  f2.agent.status = 'running'
+  f2.result.resolve({ text: '' })
+  await f2.v.submitAudioBuffer(f2.v.begin(), Buffer.from('wav'))
+  assert.equal(f2.sent.length, 0)
+  assert.equal(f2.v.snapshot().state, 'executing')
+  assert.equal(f2.v.snapshot().error, undefined)
+})
+
+test('auto sttProvider follows DSH default (pins the selected provider) and supports deepseek-asr override', async () => {
+  const f = fixture()
+  f.settings.sttProvider = 'auto'
+  f.result.resolve({ text: '向左移' })
+  await f.v.submitAudioBuffer(f.v.begin(), Buffer.from('wav'))
+  assert.equal(f.calls[0][0].providerId, 'deepseek-asr')
+  assert.equal(f.sent[0][1], '向左移')
+
+  const f2 = fixture()
+  f2.settings.sttProvider = 'deepseek-asr'
+  f2.result.resolve({ text: '点确定' })
+  await f2.v.submitAudioBuffer(f2.v.begin(), Buffer.from('wav'))
+  assert.equal(f2.calls[0][0].providerId, 'deepseek-asr')
+})
+
+test('auto retries the identical WAV locally, skips cloud for ten minutes, then probes once', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100_000 })
+  const { v, speechController, settings, provider, sent } = fixture()
+  settings.sttProvider = 'auto'
+  const calls = []
+  speechController.transcribe = async req => {
+    calls.push(req)
+    if (req.providerId === 'deepseek-asr') throw Object.assign(new Error('Cloud recognition failed'), {
+      code: 'speech/transcription-failed', details: { code: 'service-unavailable' },
+    })
+    return { text: 'local transcript' }
+  }
+  const submit = () => v.submitAudioBuffer(v.begin(), Buffer.from([0, 1]), 'pcm')
+  await submit()
+  assert.equal(v.snapshot().stt.providerId, 'sensevoice-local')
+  assert.equal(v.snapshot().error, undefined)
+  t.mock.timers.tick(599999); await submit()
+  t.mock.timers.tick(1); await submit()
+  assert.deepEqual(calls.map(r => r.providerId), ['deepseek-asr', 'sensevoice-local', 'sensevoice-local', 'deepseek-asr', 'sensevoice-local'])
+  assert.equal(new Set(calls.map(r => r.audioBase64)).size, 1)
+  assert.equal(sent.length, 3)
+  provider.preparation.phase = 'unprepared'
+  settings.sttProvider = 'deepseek-asr'
+  await assert.rejects(submit(), /Cloud recognition/)
+  assert.equal(calls.at(-1).providerId, 'deepseek-asr')
+})
+
+test('invalid audio, unavailable local model and Stop do not start a second transcription', async () => {
+  for (const mode of ['validation', 'unavailable', 'stop']) {
+    const { v, speechController, settings, provider, sent } = fixture()
+    settings.sttProvider = 'auto'
+    const calls = [], gate = Promise.withResolvers()
+    speechController.transcribe = req => { calls.push(req); return gate.promise }
+    if (mode === 'unavailable') provider.preparation.phase = 'unprepared'
+    const utterance = v.submitAudioBuffer(v.begin(), Buffer.from('wave'))
+    if (mode === 'stop') v.stop()
+    gate.reject(new Error(mode === 'validation' ? 'invalid audio' : 'request failed: fetch failed ()'))
+    if (mode === 'stop') { await utterance; assert.equal(v.snapshot().state, 'idle') }
+    else await assert.rejects(utterance)
+    assert.deepEqual(calls.map(r => r.providerId), ['deepseek-asr'])
+    assert.equal(sent.length, 0)
+  }
+})
+
+test('approval PTT is consumed before chat/review; displayed id, native capture and enabled setting are required', async () => {
+  let current = { id: 'request-A', revision: 1 }
+  const attempts = []
+  const f = fixture({ snapshot: () => ({ ...current }), current: () => current, speak(binding, text) {
+    attempts.push({ binding, text })
+  } })
+  f.settings.voiceApproval = true
+  assert.throws(() => f.v.begin(), /悬浮/)
+  assert.throws(() => f.v.begin('stale'), /悬浮/)
+  f.settings.voiceApproval = false
+  assert.throws(() => f.v.begin(current.id), /悬浮/)
+  f.settings.voiceApproval = true
+  const id = f.v.begin(current.id)
+  await assert.rejects(f.v.submitAudioBuffer(id, Buffer.alloc(44), 'wav'), /native PTT/)
+  const job = f.v.submitAudioBuffer(id, [0, 0], 'pcm')
+  current = { id: 'request-B', revision: 2 }
+  f.result.resolve({ text: '等等我看看再决定' }); await job
+  assert.deepEqual(attempts, [{ binding: { id: 'request-A', revision: 1 }, text: '等等我看看再决定' }])
+  assert.equal(f.sent.length, 0)
+  assert.equal(f.v.snapshot().awaitingSend, false)
+  assert.equal(f.v.snapshot().lastTranscript, undefined)
+})
+
+test('ordinary dictation never steers or approves across a permission appearing during ASR', async () => {
+  let binding = { revision: 0 }
+  const f = fixture({ snapshot: () => binding, speak: () => assert.fail('unbound decision') })
+  const job = f.v.submitAudioBuffer(f.v.begin(), [0, 0], 'pcm')
+  binding = { id: 'new', revision: 1 }
+  f.result.resolve({ text: 'allow' }); await job
+  assert.equal(f.sent.length, 0)
+  assert.equal(f.v.snapshot().awaitingSend, false)
+})

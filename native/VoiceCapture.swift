@@ -1,0 +1,264 @@
+import AVFoundation
+import Foundation
+
+// Only converted PCM crosses between the hardware tap and the UI. A retired tap
+// keeps its own buffer and can never append to the replacement input device.
+final class VoicePCM: @unchecked Sendable {
+    private let lock = NSLock()
+    private var history = [UInt8](repeating: 0, count: historyBytes)
+    private var head = 0, used = 0
+    private var recording: Data?
+    private var prefixBytes = 0
+    private var rms: CGFloat = 0
+    static let historyBytes = 12_800
+
+    func append(_ bytes: Data, level: CGFloat) {
+        lock.withLock {
+            rms = level
+            let n = min(bytes.count, Self.historyBytes)
+            let end = bytes.endIndex, start = end - n, first = min(n, Self.historyBytes - head)
+            history.withUnsafeMutableBytes { dest in
+                guard let ptr = dest.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                bytes.copyBytes(to: ptr + head, from: start..<(start + first))
+                bytes.copyBytes(to: ptr, from: (start + first)..<end)
+            }
+            head = (head + n) % Self.historyBytes
+            used = min(Self.historyBytes, used + n)
+            if recording != nil {
+                let space = 1_920_000 - recording!.count
+                recording!.append(bytes.prefix(space))
+            }
+        }
+    }
+    func begin(preRoll: Bool = true) {
+        lock.withLock {
+            if !preRoll { prefixBytes = 0; recording = Data(); return }
+            let start = (head - used + Self.historyBytes) % Self.historyBytes
+            let first = min(used, Self.historyBytes - start)
+            var prefix = Data(history[start..<(start + first)])
+            prefix.append(contentsOf: history.prefix(used - first))
+            prefixBytes = used
+            recording = prefix
+        }
+    }
+    func acceptsRelease(held: TimeInterval) -> Bool {
+        lock.withLock { held >= 0.220 && (recording?.count ?? 0) - prefixBytes >= 7_000 }
+    }
+    func finish() -> Data {
+        lock.withLock {
+            defer { recording = nil; prefixBytes = 0 }
+            return recording ?? Data()
+        }
+    }
+    func discard() {
+        lock.withLock {
+            recording = nil; prefixBytes = 0
+            head = 0; used = 0
+        }
+    }
+    var level: CGFloat { lock.withLock { rms } }
+}
+
+@MainActor final class VoiceCapture {
+    private static let audioQueue = DispatchQueue(label: "dsh.voice.audio", qos: .userInteractive)
+    private var engine: AVAudioEngine?
+    private var opening = false
+    private var engineEpoch: UInt64 = 0
+    private var observer: NSObjectProtocol?
+    private var samples = VoicePCM()
+    private var press: TimeInterval?
+    private var holdID = UUID()
+    private var timer: Timer?
+    private var tail: Task<Void, Never>?
+    private var keepWarm = false
+    var onLevel: (CGFloat) -> Void = { _ in }
+    var onError: (String, String) -> Void = { _, _ in }
+    var onLimit: () -> Void = {}
+
+    static var micStatus: String {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: return "authorized"
+        case .notDetermined: return "notDetermined"
+        case .restricted: return "restricted"
+        default: return "denied"
+        }
+    }
+
+    func warm(_ wanted: Bool) {
+        guard wanted != keepWarm else { return }
+        keepWarm = wanted
+        if wanted && Self.micStatus == "authorized" { open() }
+        if !wanted && press == nil { close() }
+    }
+
+    func begin(preRoll: Bool = true) {
+        guard press == nil else { return }
+        holdID = UUID()
+        let id = holdID
+        press = ProcessInfo.processInfo.systemUptime
+        samples.begin(preRoll: preRoll)
+        let clock = Timer(timeInterval: 1 / 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let press = self.press else { return }
+                if ProcessInfo.processInfo.systemUptime - press >= 60 { self.onLimit() }
+                else { self.onLevel(self.samples.level) }
+            }
+        }
+        timer = clock
+        RunLoop.main.add(clock, forMode: .common)
+        if Self.micStatus == "notDetermined" {
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] allowed in
+                DispatchQueue.main.async {
+                    guard let self, self.press != nil, self.holdID == id else { return }
+                    self.startAuthorized(allowed)
+                }
+            }
+        } else { startAuthorized(Self.micStatus == "authorized") }
+    }
+
+    private func startAuthorized(_ allowed: Bool) {
+        guard allowed else { return onError("permission_error", "请允许麦克风访问 · Allow microphone access") }
+        open()
+    }
+
+    private func open() {
+        guard engine == nil, !opening else { return }
+        opening = true
+        let epoch = engineEpoch
+        let sink = samples
+        // VoiceProcessingIO / AVAudioEngine startup blocks CoreAudio for ~250-600ms;
+        // run it off @MainActor so the floating capsule appears on the very first frame.
+        Self.audioQueue.async { [weak self] in
+            let audio = AVAudioEngine(), input = audio.inputNode
+            do {
+                try input.setVoiceProcessingEnabled(true)
+                input.isVoiceProcessingBypassed = false
+                input.isVoiceProcessingAGCEnabled = true
+                if #available(macOS 14.0, *) {
+                    input.voiceProcessingOtherAudioDuckingConfiguration = .init(
+                        enableAdvancedDucking: false,
+                        duckingLevel: .min
+                    )
+                }
+            } catch {
+                // Fall back cleanly if an external/virtual audio device does not support VoiceProcessingIO.
+            }
+            let format = input.outputFormat(forBus: 0)
+            guard format.channelCount > 0, format.sampleRate > 0,
+                  let mono = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
+                  let converter = AVAudioConverter(from: format, to: mono) else {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.engineEpoch == epoch else { return }
+                    self.opening = false
+                    self.onError("input_error", "No usable microphone")
+                }
+                return
+            }
+            // VoiceProcessingIO on Apple Silicon exposes a multi-channel bus (e.g. 9 ch) where
+            // channel 0 is the hardware AEC-processed voice signal; isolate channel 0 cleanly.
+            if format.channelCount > 1 { converter.channelMap = [0] }
+            do {
+                try input.installAudioTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] block, _ in
+                    do { try Self.convert(AVAudioPCMBuffer(copying: block), converter, sink) }
+                    catch {
+                        DispatchQueue.main.async {
+                            guard let self, self.samples === sink else { return }
+                            self.close()
+                            self.onError("conversion_error", error.localizedDescription)
+                        }
+                    }
+                }
+                try audio.start()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.engineEpoch == epoch else {
+                        Self.audioQueue.async {
+                            audio.stop()
+                            audio.inputNode.removeTap(onBus: 0)
+                        }
+                        return
+                    }
+                    self.opening = false
+                    self.engine = audio
+                    self.observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: audio, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated {
+                            guard let self, self.samples === sink else { return }
+                            let held = self.press != nil
+                            self.close()
+                            if held { self.onError("input_changed", "Microphone changed during capture") }
+                            if self.keepWarm && Self.micStatus == "authorized" { self.open() }
+                        }
+                    }
+                }
+            } catch {
+                audio.stop()
+                audio.inputNode.removeTap(onBus: 0)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.engineEpoch == epoch else { return }
+                    self.opening = false
+                    self.close()
+                    self.onError("capture_error", error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    nonisolated private static func convert(_ input: AVAudioPCMBuffer, _ converter: AVAudioConverter, _ sink: VoicePCM) throws {
+        let frames = ceil(Double(input.frameLength) * 16000 / input.format.sampleRate)
+        guard let out = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: AVAudioFrameCount(frames) + 32)
+        else { throw NSError(domain: "PCM allocation", code: 1) }
+        var supplied = false, error: NSError?
+        let result = converter.convert(to: out, error: &error) { _, status in
+            if supplied { status.pointee = .noDataNow; return nil }
+            supplied = true
+            status.pointee = .haveData
+            return input
+        }
+        guard result != .error, let ptr = out.int16ChannelData?[0] else {
+            throw error ?? NSError(domain: "PCM conversion", code: 1)
+        }
+        let count = Int(out.frameLength)
+        guard count > 0 else { return }
+        var sum = 0.0
+        for i in 0..<count { let x = Double(ptr[i]) / 32768; sum += x * x }
+        sink.append(Data(bytes: ptr, count: count * 2), level: min(1, sqrt(sum / Double(count)) * 6))
+    }
+
+    func release(_ callback: @escaping (Data?) -> Void) {
+        guard tail == nil, let press else { return }
+        guard samples.acceptsRelease(held: ProcessInfo.processInfo.systemUptime - press) else {
+            cancel()
+            callback(nil)
+            return
+        }
+        tail = Task {
+            do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+            let bytes = samples.finish()
+            endHold()
+            callback(bytes)
+        }
+    }
+    private func endHold() {
+        timer?.invalidate(); timer = nil
+        tail = nil; press = nil
+        if !keepWarm { close() }
+    }
+    func cancel() {
+        tail?.cancel()
+        samples.discard()
+        endHold()
+    }
+    private func close() {
+        engineEpoch &+= 1
+        opening = false
+        if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
+        if let old = engine {
+            self.engine = nil
+            Self.audioQueue.async {
+                old.stop()
+                old.inputNode.removeTap(onBus: 0)
+            }
+        }
+        samples = VoicePCM()
+    }
+    func shutdown() { keepWarm = false; cancel() }
+}
