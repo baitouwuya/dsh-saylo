@@ -38,6 +38,7 @@
     "README.md"
   ],
   "scripts": {
+    "build:rust": "node scripts/build-rust-core.mjs",
     "build:native": "mkdir -p bin && swiftc -O -warnings-as-errors native/VoiceCapture.swift native/VoiceContext.swift native/VoicePaste.swift native/VoiceApprovalCard.swift native/VoicePanel.swift native/VoiceMain.swift -framework Vision -framework ScreenCaptureKit -framework AppKit -framework AVFoundation -framework CoreAudio -framework CoreGraphics -framework ApplicationServices -framework Foundation -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker native/VoiceInfo.plist -o bin/dsh-voice-widget-macos",
     "setup:audio-models": "node scripts/setup-audio-models.mjs",
     "test": "node --test test/*.test.js"

@@ -144,6 +144,11 @@ import IOKit.hidsystem
                 MainActor.assumeIsolated { self?.feedback = nil; self?.render(immediateHide: true) }
             }
             render()
+        case "auto_release":
+            // Escape and another key-down can cross an in-flight IPC command.
+            if let active = source, approval == nil, msg["holdId"] as? String == capture.holdID.uuidString {
+                release(active)
+            }
         case "partial_transcript":
             guard source != nil else { return }
             livePartial = (msg["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -301,7 +306,7 @@ import IOKit.hidsystem
         problem = ""
         // Render the floating capsule immediately before IPC/CoreAudio work so wake-up feels instant.
         render()
-        var event = ["type": "ptt_start", "source": from, "intent": intent]
+        var event = ["type": "ptt_start", "source": from, "intent": intent, "holdId": capture.holdID.uuidString]
         event["requestId"] = approval?.id
         send(event)
         capture.begin(preRoll: approval == nil)

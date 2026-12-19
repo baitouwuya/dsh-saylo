@@ -24,6 +24,15 @@ import Foundation
         store.discard()
         store.begin()
         precondition(store.finish().isEmpty)
-        print("PCM pre-roll, tail and short-hold checks passed")
+        store.begin(preRoll: false)
+        store.append(Data(repeating: 5, count: 12_798), level: 0)
+        precondition(store.drainChunk() == nil)
+        store.append(Data([5, 5]), level: 0)
+        let chunk = store.drainChunk()
+        precondition(chunk?.count == 12_800 && store.drainChunk() == nil)
+        store.append(Data([6, 6]), level: 0)
+        let result = store.finishWithTail()
+        precondition(result.tail == Data([6, 6]) && result.full == chunk! + result.tail)
+        print("PCM pre-roll, streaming, tail and short-hold checks passed")
     }
 }

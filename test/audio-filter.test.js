@@ -1,10 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { EventEmitter } from 'node:events'
+import { makeFakeWorker } from './fixtures/audio-worker.js'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { PassThrough, Readable } from 'node:stream'
+import { Readable } from 'node:stream'
 import { defaults, validateSettings } from '../lib/settings.js'
 import { createSttProviders, QWEN_PROVIDER_ID, CUSTOM_PROVIDER_ID } from '../lib/stt-providers.js'
 import { createVoice } from '../lib/voice.js'
@@ -19,38 +19,6 @@ function mockWave(bytes = 6400) {
   header.writeUInt16LE(2, 32); header.writeUInt16LE(16, 34)
   header.write('data', 36); header.writeUInt32LE(bytes, 40)
   return Buffer.concat([header, Buffer.alloc(bytes)])
-}
-
-function makeFakeWorker(handler) {
-  const sent = []
-  const spawnImpl = (_cmd, _args, _opts) => {
-    const child = new EventEmitter()
-    child.stdin = new PassThrough()
-    child.stdout = new PassThrough()
-    child.stderr = new PassThrough()
-    child.killed = false
-    child.kill = () => { child.killed = true; child.emit('exit', 0, null) }
-    queueMicrotask(() => child.stdout.write('{"type":"ready","pid":999}\n'))
-    let buf = ''
-    child.stdin.on('data', chunk => {
-      buf += chunk.toString('utf8')
-      let idx
-      while ((idx = buf.indexOf('\n')) >= 0) {
-        const msg = JSON.parse(buf.slice(0, idx))
-        buf = buf.slice(idx + 1)
-        sent.push(msg)
-        if (msg.cmd === 'quit') {
-          child.stdout.write(JSON.stringify({ id: msg.id, ok: true }) + '\n')
-          child.emit('exit', 0, null)
-          continue
-        }
-        const reply = handler(msg)
-        child.stdout.write(JSON.stringify({ id: msg.id, ok: true, ...reply }) + '\n')
-      }
-    })
-    return child
-  }
-  return { sent, spawnImpl }
 }
 
 test('settings validate noiseSuppression, speakerLock and speakerThreshold', () => {

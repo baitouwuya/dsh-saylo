@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
 import { apply } from '../lib/service.js'
@@ -64,7 +65,8 @@ test('exact owner-only poll/control route permits desktop forwarding and same or
   assert.equal((await request(Buffer.alloc(65), { headers: { 'content-type': 'audio/wav' } })).code, 413)
 })
 
-test('WAV upload, native PCM and Stop use the same coordinator; disabling invalidates capture', async () => {
+test('WAV upload, native PCM and Stop use the same coordinator; disabling invalidates capture', async t => {
+  const spawn = t.mock.method(ChildProcess.prototype, 'spawn', () => assert.fail('Unexpected audio subprocess'))
   const { request, services, prompts, emitted, dispose } = host()
   const c = services.voiceEnhance
   await request({ action: 'pin', sessionId: 'A' })
@@ -90,6 +92,7 @@ test('WAV upload, native PCM and Stop use the same coordinator; disabling invali
   const controls = emitted.filter(([name]) => name !== 'voice-enhance/status')
   assert.deepEqual(controls.map(e => e[0]), ['voice-enhance/before-steer', 'voice-enhance/stop', 'voice-enhance/settings'])
   assert.equal(controls[2][1].enabled, false)
+  assert.equal(spawn.mock.callCount(), 0)
   assert.equal((await request({ action: 'listen' })).code, 409)
   dispose(); assert.equal(services.route, undefined)
 })

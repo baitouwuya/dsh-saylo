@@ -43,7 +43,7 @@ final class VoicePCM: @unchecked Sendable {
             recording = prefix
         }
     }
-    func drainChunk(minBytes: Int = 19_200) -> Data? {
+    func drainChunk(minBytes: Int = 12_800) -> Data? {
         lock.withLock {
             guard let recording else { return nil }
             let avail = (recording.count - sentCursor) & ~1
@@ -85,7 +85,7 @@ final class VoicePCM: @unchecked Sendable {
     private var observer: NSObjectProtocol?
     private var samples = VoicePCM()
     private var press: TimeInterval?
-    private var holdID = UUID()
+    private(set) var holdID = UUID()
     private var timer: Timer?
     private var tail: Task<Void, Never>?
     private var keepWarm = false
@@ -112,7 +112,6 @@ final class VoicePCM: @unchecked Sendable {
 
     func begin(preRoll: Bool = true) {
         guard press == nil else { return }
-        holdID = UUID()
         let id = holdID
         press = ProcessInfo.processInfo.systemUptime
         samples.begin(preRoll: preRoll)
@@ -122,7 +121,7 @@ final class VoicePCM: @unchecked Sendable {
                 if ProcessInfo.processInfo.systemUptime - press >= 60 { self.onLimit() }
                 else {
                     self.onLevel(self.samples.level)
-                    if self.tail == nil, let chunk = self.samples.drainChunk(minBytes: 19_200) {
+                    if self.tail == nil, let chunk = self.samples.drainChunk() {
                         self.onChunk(chunk)
                     }
                 }
@@ -256,12 +255,14 @@ final class VoicePCM: @unchecked Sendable {
         }
         tail = Task {
             do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+            guard !Task.isCancelled else { return }
             let result = samples.finishWithTail()
             endHold()
             callback(result)
         }
     }
     private func endHold() {
+        holdID = UUID()
         timer?.invalidate(); timer = nil
         tail = nil; press = nil
         if !keepWarm { close() }

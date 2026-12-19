@@ -16,7 +16,7 @@ import os
 import sys
 import time
 import wave
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -73,7 +73,8 @@ class StreamEntry:
     speaker_lock: bool
     speaker_threshold: float
     denoiser_active: bool
-    chunks: list[np.ndarray] = field(default_factory=list)
+    # Rust owns segmentation and verification for pre-filtered streams.
+    chunks: list[np.ndarray] | None
 
 
 def main() -> None:
@@ -191,9 +192,8 @@ def main() -> None:
                 noise, lock, thresh = parse_filter_opts(msg)
                 s, load_sec = ensure_session(model_id)
                 streams.clear()
-                denoiser_active = False
-                if noise or lock:
-                    denoiser_active = audio_filter.start_stream_denoiser()
+                already_filtered = msg.get("alreadyFiltered") is True
+                denoiser_active = not already_filtered and (noise or lock) and audio_filter.start_stream_denoiser()
                 asr_state = s.init_streaming(
                     context=context,
                     chunk_size_sec=chunk_sec,
@@ -209,6 +209,7 @@ def main() -> None:
                     speaker_lock=lock,
                     speaker_threshold=thresh,
                     denoiser_active=denoiser_active,
+                    chunks=None if already_filtered else [],
                 )
                 emit({"id": req_id, "ok": True, "streamId": stream_id, "loadSeconds": round(load_sec, 3)})
             elif cmd == "stream_chunk":
@@ -222,7 +223,8 @@ def main() -> None:
                 if pcm.size > 0:
                     processed = audio_filter.denoise_stream_chunk(pcm) if entry.denoiser_active else pcm
                     if processed.size > 0:
-                        entry.chunks.append(processed)
+                        if entry.chunks is not None:
+                            entry.chunks.append(processed)
                         entry.asr_state = session.feed_audio(processed, entry.asr_state)
                 emit({
                     "id": req_id,
@@ -244,19 +246,22 @@ def main() -> None:
                 else:
                     processed_tail = tail
                 if processed_tail.size > 0:
-                    entry.chunks.append(processed_tail)
+                    if entry.chunks is not None:
+                        entry.chunks.append(processed_tail)
                     entry.asr_state = session.feed_audio(processed_tail, entry.asr_state)
 
-                full_pcm = np.concatenate(entry.chunks) if entry.chunks else np.zeros(0, dtype=np.float32)
-                filtered = audio_filter.filter_pcm(
-                    full_pcm,
-                    already_denoised=entry.denoiser_active,
-                    noise_suppression=entry.noise_suppression,
-                    speaker_lock=entry.speaker_lock,
-                    speaker_threshold=entry.speaker_threshold,
-                )
+                filtered = None
+                if entry.chunks is not None:
+                    full_pcm = np.concatenate(entry.chunks) if entry.chunks else np.zeros(0, dtype=np.float32)
+                    filtered = audio_filter.filter_pcm(
+                        full_pcm,
+                        already_denoised=entry.denoiser_active,
+                        noise_suppression=entry.noise_suppression,
+                        speaker_lock=entry.speaker_lock,
+                        speaker_threshold=entry.speaker_threshold,
+                    )
 
-                if filtered.filtered is not None:
+                if filtered is not None and filtered.filtered is not None:
                     emit({
                         "id": req_id,
                         "ok": True,
@@ -266,13 +271,13 @@ def main() -> None:
                         "inferenceSeconds": round(time.perf_counter() - t0, 3),
                         "model": loaded_model,
                     })
-                elif filtered.all_segments_kept:
+                elif filtered is None or filtered.all_segments_kept:
                     state = session.finish_streaming(entry.asr_state)
                     emit({
                         "id": req_id,
                         "ok": True,
                         "text": str(getattr(state, "text", "") or "").strip(),
-                        "speakerScore": filtered.speaker_score,
+                        "speakerScore": filtered.speaker_score if filtered is not None else None,
                         "inferenceSeconds": round(time.perf_counter() - t0, 3),
                         "model": loaded_model,
                     })
@@ -309,14 +314,14 @@ def main() -> None:
                     language = None
                 noise, lock, thresh = parse_filter_opts(msg)
                 t0 = time.perf_counter()
-                filtered = audio_filter.filter_pcm(
+                filtered = None if msg.get("alreadyFiltered") is True else audio_filter.filter_pcm(
                     pcm,
                     already_denoised=False,
                     noise_suppression=noise,
                     speaker_lock=lock,
                     speaker_threshold=thresh,
                 )
-                if filtered.filtered is not None:
+                if filtered is not None and filtered.filtered is not None:
                     emit({
                         "id": req_id,
                         "ok": True,
@@ -331,14 +336,14 @@ def main() -> None:
                 else:
                     s, load_sec = ensure_session(model_id)
                     t1 = time.perf_counter()
-                    result = s.transcribe(filtered.pcm, context=context, language=language)
+                    result = s.transcribe(pcm if filtered is None else filtered.pcm, context=context, language=language)
                     infer_sec = time.perf_counter() - t1
                     emit({
                         "id": req_id,
                         "ok": True,
                         "text": str(getattr(result, "text", "") or "").strip(),
                         "language": getattr(result, "language", None),
-                        "speakerScore": filtered.speaker_score,
+                        "speakerScore": filtered.speaker_score if filtered is not None else None,
                         "audioSeconds": round(audio_sec, 3),
                         "inferenceSeconds": round(infer_sec, 3),
                         "loadSeconds": round(load_sec, 3),

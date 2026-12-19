@@ -229,3 +229,38 @@ test('native context and intent reach the coordinator; paste waits for its own r
   assert.deepEqual(attempts, Array(3).fill('dictation'))
   assert.deepEqual(completed, ['hold-1'])
 })
+
+test('auto-release is bound to the native hold, never submits twice and ignores manual-first release, stale ids and approvals', async t => {
+  const submitted = [], finishing = Promise.withResolvers()
+  const { ctx, children: [p], calls, warnings } = fixture(t, { overrides: {
+    submitAudioBuffer(id) { submitted.push(id); if (id === 2) return finishing.promise },
+    pushAudioChunk(captureId) { ctx.emit('voice-enhance/auto-release', { captureId }) },
+  } })
+  const down = holdId => frame('ptt_start', { holdId, source: 'f5' })
+  const chunk = frame('ptt_chunk', { sampleRate: 16000, pcmBase64: 'AQI=' })
+  const endpoint = captureId => ctx.emit('voice-enhance/auto-release', { captureId })
+  const releases = () => p.messages.filter(msg => msg.type === 'auto_release')
+  p.send(down('first') + chunk + chunk)
+  await until(() => releases().length === 1)
+  // The key and VAD both reached the release path during the same tail.
+  p.send(audio + audio)
+  await until(() => submitted.length === 1)
+  p.send(down('second') + audio)
+  await until(() => submitted.length === 2)
+  endpoint(1)
+  endpoint(2)
+  finishing.resolve()
+  await delay(0)
+  p.send(down('third') + frame('focus_session'))
+  await until(() => calls.at(-1)?.[0] === 'focus')
+  endpoint(2)
+  endpoint(3)
+  p.send(frame('ptt_cancel') + frame('ptt_start', { holdId: 'approval', requestId: 'card' }) + chunk)
+  await until(() => calls.some(([event]) => event === 'bound'))
+  endpoint(4)
+  ctx.emit('voice-enhance/status', { state: 'executing' })
+  await until(() => p.messages.at(-1)?.state === 'executing')
+  assert.deepEqual(releases(), [{ type: 'auto_release', holdId: 'first' }, { type: 'auto_release', holdId: 'third' }])
+  assert.deepEqual(submitted, [1, 2])
+  assert.deepEqual(warnings, [])
+})
