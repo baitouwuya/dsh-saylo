@@ -21,6 +21,7 @@ import IOKit.hidsystem
     private var directiveTimer: Timer?
     private var directiveText = ""
     private var directiveSelectionRewrite = false
+    private var probedSelectedText = ""
     private var lastAutoFinishAt: TimeInterval = 0
     private var pressedAt: TimeInterval = 0
     private var screenContext = true
@@ -246,6 +247,7 @@ import IOKit.hidsystem
                 directivePhase = .none
                 directiveText = ""
                 directiveSelectionRewrite = false
+                probedSelectedText = ""
             }
             if ["executing", "steering", "listening"].contains(state) { dictationFlow = false }
             else if ["polishing", "pasted", "copied"].contains(state) { dictationFlow = true }
@@ -412,6 +414,7 @@ import IOKit.hidsystem
         directivePhase = .none
         directiveText = ""
         directiveSelectionRewrite = false
+        probedSelectedText = ""
         capture.suppressChunks = false
         historyPanel.dismiss()
         livePartial = ""
@@ -462,7 +465,17 @@ import IOKit.hidsystem
             guard let self else { return }
             releasing = false
             source = nil
-            let snapshot = context?.value.message
+            var snapshot = context?.value.message
+            if selectionDirect, !probedSelectedText.isEmpty {
+                var snap = snapshot ?? [:]
+                let existing = (snap["selectedText"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if existing.isEmpty {
+                    snap["selectedText"] = probedSelectedText
+                    snap["isEditableText"] = true
+                }
+                snapshot = snap
+            }
+            probedSelectedText = ""
             context = nil
             let silentDirect = selectionDirect && cancelEmptyDirective && (result == nil || !Self.hasSpeechEnergy(result!.full))
             if let result, !silentDirect {
@@ -500,6 +513,7 @@ import IOKit.hidsystem
         directivePhase = .none
         directiveText = ""
         directiveSelectionRewrite = false
+        probedSelectedText = ""
         capture.suppressChunks = false
         livePartial = ""
         dictationFlow = false
@@ -661,14 +675,28 @@ import IOKit.hidsystem
             directiveTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, self.source == key, !self.releasing, self.directivePhase == .pending else { return }
-                    let hasSel = self.dictationHasSelection
-                        || !(self.context?.value.selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                    self.directiveSelectionRewrite = hasSel
+                    let liveCtx = self.context?.value
+                    let axSel = (liveCtx?.selectedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.probedSelectedText = ""
+                    self.directiveSelectionRewrite = !axSel.isEmpty
                     self.directivePhase = .recording
                     self.capture.suppressChunks = true
                     self.sound.play(.directive)
                     self.send(["type": "ptt_directive_start"])
                     self.render()
+                    // Universal fallback for Electron/Chromium/WeChat/Zed editors that hide AXSelectedText:
+                    // non-destructively probe selection via Cmd+C while user holds F5 (skips password fields).
+                    if axSel.isEmpty && liveCtx?.isSecureField != true {
+                        let holdId = self.capture.holdID
+                        self.paste.probeSelection { [weak self] selected in
+                            guard let self, self.source == key, self.capture.holdID == holdId,
+                                  self.directivePhase == .recording, let selected, !selected.isEmpty else { return }
+                            self.probedSelectedText = selected
+                            self.directiveSelectionRewrite = true
+                            self.dictationHasSelection = true
+                            self.render()
+                        }
+                    }
                 }
             }
         }

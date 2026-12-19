@@ -66,6 +66,34 @@ import CoreGraphics
         return false
     }
 
+    // Non-destructive Cmd+C selection probe for Electron/Chromium/custom editors that do not expose
+    // AXSelectedText. Snapshots the clipboard first and restores it immediately after reading.
+    func probeSelection(completion: @escaping (String?) -> Void) {
+        guard pending == nil, CGPreflightPostEventAccess(),
+              let down = CGEvent(keyboardEventSource: nil, virtualKey: 8, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: 8, keyDown: false) else {
+            return completion(nil)
+        }
+        let savedItems = snapshot()
+        let beforeCount = board.changeCount
+        for event in [down, up] {
+            event.flags = .maskCommand
+            event.post(tap: .cgAnnotatedSessionEventTap)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(60)) {
+            guard self.board.changeCount != beforeCount else {
+                return completion(nil)
+            }
+            let copied = self.board.string(forType: .string)
+            if let savedItems {
+                self.board.clearContents()
+                if !savedItems.isEmpty { self.board.writeObjects(savedItems) }
+            }
+            let trimmed = copied?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            completion(trimmed.isEmpty ? nil : String(copied!.prefix(1500)))
+        }
+    }
+
     func paste(_ text: String, targetPid: pid_t?, completion: @escaping (Outcome) -> Void) {
         // Zero-loss fallback: if Accessibility is missing, the target window changed, or focus is on
         // an obviously non-text control, preserve the polished text on the clipboard instead of losing it.

@@ -77,14 +77,22 @@ struct WindowContext {
     }
 
     mutating func readFocus() -> Bool {
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.12)
+        // Enable Chromium/Electron accessibility tree on demand so selected text & caret bounds are exposed.
+        AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+
         let system = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(system, 0.15)
+        AXUIElementSetMessagingTimeout(system, 0.12)
         var value: CFTypeRef?
-        let status = AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &value)
+        var status = AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &value)
+        if status != .success || value == nil {
+            status = AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &value)
+        }
         guard status == .success, let value else { return status == .noValue || status == .attributeUnsupported }
         guard CFGetTypeID(value) == AXUIElementGetTypeID() else { return false }
         let focus = value as! AXUIElement
-        AXUIElementSetMessagingTimeout(focus, 0.15)
+        AXUIElementSetMessagingTimeout(focus, 0.12)
         var owner: pid_t = 0
         guard AXUIElementGetPid(focus, &owner) == .success, owner == pid,
               let role = attribute(focus, kAXRoleAttribute) as? String else { return false }
@@ -102,13 +110,30 @@ struct WindowContext {
             AXUIElementCopyAttributeNames(focus, &names)
             isEditableText = writable.boolValue || range != nil || (names as? [String])?.contains(kAXSelectedTextRangeAttribute) == true
         }
-        if let selected = attribute(focus, kAXSelectedTextAttribute) as? String {
+        if let selected = attribute(focus, kAXSelectedTextAttribute) as? String, !selected.isEmpty {
             selectedText = String(selected.prefix(1500))
+        }
+        // Fallback 1: parameterized AXStringForRange when AXSelectedText is empty (common in WebKit/Electron).
+        if selectedText.isEmpty, let range, CFGetTypeID(range) == AXValueGetTypeID() {
+            var cfRange = CFRange(location: 0, length: 0)
+            if AXValueGetValue(range as! AXValue, .cfRange, &cfRange), cfRange.length > 0 {
+                var paramRef: CFTypeRef?
+                if AXUIElementCopyParameterizedAttributeValue(
+                    focus, kAXStringForRangeParameterizedAttribute as CFString, range, &paramRef
+                ) == .success, let str = paramRef as? String, !str.isEmpty {
+                    selectedText = String(str.prefix(1500))
+                }
+            }
         }
         if let text = attribute(focus, kAXValueAttribute) as? NSString {
             var cursor = CFRange(location: text.length, length: 0)
             if let range, CFGetTypeID(range) == AXValueGetTypeID() {
                 AXValueGetValue(range as! AXValue, .cfRange, &cursor)
+            }
+            // Fallback 2: slice AXValue using the selected CFRange if still empty.
+            if selectedText.isEmpty, cursor.length > 0, cursor.location >= 0,
+               cursor.location + cursor.length <= text.length {
+                selectedText = String(text.substring(with: NSRange(location: cursor.location, length: min(cursor.length, 1500))))
             }
             let start = max(0, min(cursor.location - 200, text.length - 400))
             surroundingText = text.substring(with: NSRange(location: start, length: min(400, text.length)))
