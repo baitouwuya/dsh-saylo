@@ -281,3 +281,18 @@ test('missing Rust binary selects Python for status, enrollment, preprocessing a
   assert.deepEqual(f.pasted, ['fallback'])
   assert.equal(f.rust.starts.length, 0)
 })
+
+test('short single-word utterance gated by live VAD flushes full denoised audio to Qwen on finish', async t => {
+  const f = fixture(t, {
+    rustReply: m => m.cmd === 'stream_chunk'
+      ? { pcmBase64: b64(7), speechDetected: false, isSpeaking: false, trailingSilenceMs: 0, endpointReached: false }
+      : { ...accepted, tailPcmBase64: b64(9) },
+    asrReply: m => m.cmd === 'stream_finish' ? { text: 'release' } : {},
+  })
+  const id = f.voice.begin()
+  f.voice.pushChunk(id, pcm(1))
+  await f.submit(id)
+  assert.deepEqual(commands(f.asr), ['stream_start', 'stream_finish'])
+  assert.equal(f.asr.sent[1].pcmBase64, Buffer.concat([pcm(7), pcm(9)]).toString('base64'))
+  assert.deepEqual(f.pasted, ['release'])
+})
