@@ -4,7 +4,7 @@ import IOKit.hidsystem
 
 @main @MainActor final class VoiceMain: NSObject, NSApplicationDelegate {
     private var keyTap: CFMachPort?
-    private var hotkey = "off", secondary = "off", secondaryAction = "agent", inputMode = "smart", triggerMode = "hold"
+    private var hotkey = "off", secondary = "off", secondaryAction = "agent", inputMode = "smart", triggerMode = "hold", secondaryTriggerMode = "hold"
     private var toggleLatched = false
     private var pressedAt: TimeInterval = 0
     private var screenContext = true
@@ -102,6 +102,11 @@ import IOKit.hidsystem
                 return send(["type": "error", "code": "protocol_error", "message": "Invalid triggerMode"])
             }
             triggerMode = trig
+            let secTrig = msg["secondaryTriggerMode"] as? String ?? "hold"
+            guard ["hold", "toggle", "hybrid"].contains(secTrig) else {
+                return send(["type": "error", "code": "protocol_error", "message": "Invalid secondaryTriggerMode"])
+            }
+            secondaryTriggerMode = secTrig
             secondaryAction = msg["secondaryAction"] as? String ?? "agent"
             inputMode = msg["inputMode"] as? String ?? "smart"
             screenContext = msg["screenContext"] as? Bool == true
@@ -114,8 +119,8 @@ import IOKit.hidsystem
             refreshWarmth()
             render(immediateHide: true)
             send(["type": "settings_applied", "micWarmMode": warmMode, "pttHotkey": hotkey, "triggerMode": triggerMode,
-                  "secondaryHotkey": secondary, "secondaryAction": secondaryAction, "inputMode": inputMode,
-                  "screenContext": screenContext])
+                  "secondaryHotkey": secondary, "secondaryTriggerMode": secondaryTriggerMode, "secondaryAction": secondaryAction,
+                  "inputMode": inputMode, "screenContext": screenContext])
         case "paste_text":
             guard let id = msg["id"] as? String, let text = msg["text"] as? String, !text.isEmpty else {
                 return send(["type": "error", "code": "protocol_error", "message": "Invalid paste command"])
@@ -183,6 +188,7 @@ import IOKit.hidsystem
     private func render(immediateHide: Bool = false) {
         guard NSScreen.main != nil else { return }
         let key = ["right_option": "右 ⌥", "option+space": "⌥ Space", "f5": "F5"][hotkey] ?? "光球"
+        let approvalKey = ["right_option": "右 ⌥", "option+space": "⌥ Space", "f5": "F5"][secondary != "off" ? secondary : hotkey] ?? key
         let activeHint: String
         if source != nil && !livePartial.isEmpty {
             activeHint = livePartial
@@ -229,7 +235,7 @@ import IOKit.hidsystem
             let fallback = !transcript.isEmpty ? transcript : (!livePartial.isEmpty ? livePartial : "聆听中…")
             barContent = (fallback, true)
         }
-        panel.approval(approval, hint: feedback ?? (voiceApproval ? "点击按钮，或按住 " + key + " 说「允许 / 拒绝」" : "请选择授权范围")) { [weak self] id, option in
+        panel.approval(approval, hint: feedback ?? (voiceApproval ? "点击按钮，或按住 " + approvalKey + " 说「允许 / 拒绝」" : "请选择授权范围")) { [weak self] id, option in
             guard self?.approval?.id == id else { return }
             self?.send(["type": "approval_action", "requestId": id, "optionId": option])
         }
@@ -409,7 +415,7 @@ import IOKit.hidsystem
     }
 
     private func modeFor(_ key: String) -> String {
-        key == hotkey ? triggerMode : "hold"
+        key == hotkey ? triggerMode : secondaryTriggerMode
     }
 
     private func handleTriggerDown(_ key: String) {

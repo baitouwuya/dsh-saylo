@@ -264,3 +264,26 @@ test('auto-release is bound to the native hold, never submits twice and ignores 
   assert.deepEqual(submitted, [1, 2])
   assert.deepEqual(warnings, [])
 })
+
+test('Desktop Control voiceHotkey overrides secondary binding and guards against hotkey conflicts', async t => {
+  const { ctx, children: [p], warnings } = fixture(t, {
+    overrides: { settings: () => ({ ...defaults, inputMode: 'dictation', pttHotkey: 'f5', triggerMode: 'toggle', secondaryHotkey: 'off' }) },
+  })
+  await until(() => p.messages.length === 3)
+  assert.equal(p.messages[0].pttHotkey, 'f5')
+  assert.equal(p.messages[0].secondaryHotkey, 'off')
+
+  ctx.emit('cua-copilot/settings', { enabled: true, voiceHotkey: 'right_option', voiceTriggerMode: 'hold' })
+  await until(() => p.messages.length === 4)
+  assert.equal(p.messages[3].pttHotkey, 'f5')
+  assert.equal(p.messages[3].secondaryHotkey, 'right_option')
+  assert.equal(p.messages[3].secondaryTriggerMode, 'hold')
+  assert.equal(p.messages[3].secondaryAction, 'agent')
+
+  // Conflict with Voice Input hotkey (f5) warns and keeps Voice Input binding intact.
+  ctx.emit('cua-copilot/settings', { enabled: true, voiceHotkey: 'f5', voiceTriggerMode: 'hold' })
+  await until(() => p.messages.length === 5)
+  assert.equal(p.messages[4].pttHotkey, 'f5')
+  assert.equal(p.messages[4].secondaryHotkey, 'off')
+  assert.ok(warnings.some(w => /conflicts with Voice Input hotkey/.test(w)))
+})
