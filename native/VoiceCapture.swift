@@ -77,10 +77,24 @@ final class VoicePCM: @unchecked Sendable {
     var level: CGFloat { lock.withLock { rms } }
 }
 
+private final class ReadyLatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    func trip() -> Bool {
+        lock.withLock {
+            if fired { return false }
+            fired = true
+            return true
+        }
+    }
+}
+
 @MainActor final class VoiceCapture {
     private static let audioQueue = DispatchQueue(label: "dsh.voice.audio", qos: .userInteractive)
     private var engine: AVAudioEngine?
     private var opening = false
+    private(set) var hasLiveAudio = false
+    var isReady: Bool { engine != nil && hasLiveAudio }
     private var engineEpoch: UInt64 = 0
     private var observer: NSObjectProtocol?
     private var samples = VoicePCM()
@@ -89,6 +103,7 @@ final class VoicePCM: @unchecked Sendable {
     private var timer: Timer?
     private var tail: Task<Void, Never>?
     private var keepWarm = false
+    var onReady: () -> Void = {}
     var onLevel: (CGFloat) -> Void = { _ in }
     var onChunk: (Data) -> Void = { _ in }
     var onError: (String, String) -> Void = { _, _ in }
@@ -149,6 +164,7 @@ final class VoicePCM: @unchecked Sendable {
         opening = true
         let epoch = engineEpoch
         let sink = samples
+        let latch = ReadyLatch()
         // VoiceProcessingIO / AVAudioEngine startup blocks CoreAudio for ~250-600ms;
         // run it off @MainActor so the floating capsule appears on the very first frame.
         Self.audioQueue.async { [weak self] in
@@ -182,7 +198,16 @@ final class VoicePCM: @unchecked Sendable {
             if format.channelCount > 1 { converter.channelMap = [0] }
             do {
                 try input.installAudioTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] block, _ in
-                    do { try Self.convert(AVAudioPCMBuffer(copying: block), converter, sink) }
+                    do {
+                        try Self.convert(AVAudioPCMBuffer(copying: block), converter, sink)
+                        if latch.trip() {
+                            DispatchQueue.main.async { [weak self] in
+                                guard let self, self.engineEpoch == epoch else { return }
+                                self.hasLiveAudio = true
+                                self.onReady()
+                            }
+                        }
+                    }
                     catch {
                         DispatchQueue.main.async {
                             guard let self, self.samples === sink else { return }
@@ -202,6 +227,7 @@ final class VoicePCM: @unchecked Sendable {
                     }
                     self.opening = false
                     self.engine = audio
+                    if self.hasLiveAudio { self.onReady() }
                     self.observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: audio, queue: .main) { [weak self] _ in
                         MainActor.assumeIsolated {
                             guard let self, self.samples === sink else { return }
@@ -275,6 +301,7 @@ final class VoicePCM: @unchecked Sendable {
     private func close() {
         engineEpoch &+= 1
         opening = false
+        hasLiveAudio = false
         if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
         if let old = engine {
             self.engine = nil

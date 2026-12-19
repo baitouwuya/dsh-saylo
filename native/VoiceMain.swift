@@ -46,6 +46,7 @@ import IOKit.hidsystem
     }
 
     private func start() {
+        capture.onReady = { [weak self] in self?.render() }
         capture.onError = { [weak self] code, message in self?.fail(code, message) }
         capture.onLevel = { [weak self] value in self?.panel.meter(value) }
         capture.onChunk = { [weak self] chunk in
@@ -176,7 +177,7 @@ import IOKit.hidsystem
     }
 
     private func isActive(_ s: String) -> Bool {
-        ["listening", "dictating", "transcribing", "polishing", "executing", "steering"].contains(s)
+        ["preparing", "listening", "dictating", "transcribing", "polishing", "executing", "steering"].contains(s)
     }
 
     private func render(immediateHide: Bool = false) {
@@ -206,10 +207,13 @@ import IOKit.hidsystem
         } else if ["polishing", "pasted"].contains(state) {
             dictationFlow = true
         }
-        let effective = source == nil ? state : dictating ? "dictating" : "listening"
+        let preparing = source != nil && !capture.isReady
+        let effective = source == nil ? state : preparing ? "preparing" : dictating ? "dictating" : "listening"
         let useDictationBar = approval == nil && feedback == nil && (dictationFlow || ["dictating", "polishing", "pasted"].contains(effective))
         let barContent: (String, Bool)
         switch effective {
+        case "preparing":
+            barContent = (dictationHasSelection ? "选中改写 · 准备中…" : "准备中…", true)
         case "dictating":
             barContent = !livePartial.isEmpty ? (livePartial, false)
                 : (dictationHasSelection ? "选中改写 · 聆听中…" : "聆听中…", true)
@@ -286,7 +290,7 @@ import IOKit.hidsystem
         cooldown?.cancel()
         inCooldown = true
         cooldown = Task {
-            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            do { try await Task.sleep(for: .seconds(180)) } catch { return }
             inCooldown = false
             refreshWarmth()
         }

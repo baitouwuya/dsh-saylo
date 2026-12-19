@@ -28,6 +28,7 @@ private final class VoiceOrb: PressTarget {
         let time = CACurrentMediaTime()
         let colors: (NSColor, NSColor, Double)
         switch state {
+        case "preparing": colors = (.systemOrange, .systemYellow, 5)
         case "listening", "dictating": colors = (.systemMint, .cyan, 7)
         case "transcribing", "polishing": colors = (.systemPurple, .systemOrange, 4)
         case "executing": colors = (.systemBlue, .cyan, 5)
@@ -99,6 +100,17 @@ private final class MiniWave: NSView {
             NSColor.white.setFill()
             NSBezierPath(roundedRect: NSRect(x: center.x - 0.8, y: center.y - 0.4, width: 1.6, height: 3.8), xRadius: 0.8, yRadius: 0.8).fill()
             NSBezierPath(ovalIn: NSRect(x: center.x - 0.9, y: center.y - 3.2, width: 1.8, height: 1.8)).fill()
+            return
+        }
+        if state == "preparing" {
+            for i in 0..<3 {
+                let pulse = 0.35 + 0.65 * (0.5 + 0.5 * sin(time * 7.5 - Double(i) * 1.1))
+                let r = 1.7 + CGFloat(pulse) * 0.9
+                let x = center.x + CGFloat(i - 1) * 5.2
+                NSColor.systemOrange.blended(withFraction: CGFloat(pulse) * 0.4, of: .systemYellow)?
+                    .withAlphaComponent(0.45 + CGFloat(pulse) * 0.55).setFill()
+                NSBezierPath(ovalIn: NSRect(x: x - r, y: center.y - r, width: r * 2, height: r * 2)).fill()
+            }
             return
         }
         let maxHeights: [CGFloat] = [9, 14, 17, 14, 9]
@@ -344,6 +356,7 @@ private final class CapsuleLabel: NSTextField {
             glass.layer?.cornerRadius = Self.barHeight / 2
             let border: NSColor
             switch state {
+            case "preparing": border = NSColor.systemOrange.withAlphaComponent(0.42)
             case "transcribing", "polishing": border = NSColor.systemPurple.withAlphaComponent(0.42)
             case "pasted": border = NSColor.systemMint.withAlphaComponent(0.46)
             case "error": border = NSColor.systemPink.withAlphaComponent(0.46)
@@ -410,7 +423,7 @@ private final class CapsuleLabel: NSTextField {
         orb.state = state
         if !["listening", "dictating"].contains(state) { meter(0) }
         stop.isHidden = ["idle", "pasted", "error"].contains(state)
-        titleLine.stringValue = ["idle": "就绪 · Ready", "listening": "聆听中 · Listening", "transcribing": "转写中 · Decoding",
+        titleLine.stringValue = ["idle": "就绪 · Ready", "preparing": "准备中 · Preparing", "listening": "聆听中 · Listening", "transcribing": "转写中 · Decoding",
                                  "dictating": "语音输入 · Dictating", "polishing": "智能润色 · Polishing", "pasted": "已上屏 · Pasted",
                                  "executing": "执行中 · Running", "steering": "纠偏中 · Steering", "error": "出错 · Error"][state] ?? state
         hintLine.lineBreakMode = (state == "dictating" || state == "listening") ? .byTruncatingHead : .byTruncatingTail
