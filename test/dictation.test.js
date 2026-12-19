@@ -120,3 +120,14 @@ test('polishLevel supports faithful (full wording retention), standard and conci
   await run(ctxConcise, '嗯我先试了方案A，然后发现延迟偏高，后来那个又改成了方案B', { appName: 'Notes' }, { ...defaults, polishLevel: 'concise' })
   assert.match(ctxConcise.calls[0].system, /精炼.*无冗余/)
 })
+
+test('polishModel routes dictation polishing to any configured DSH provider/model', async () => {
+  const { validateSettings } = await import('../lib/settings.js')
+  assert.equal(validateSettings({ polishModel: 'google/gemini-3.8-flash' }).polishModel, 'google/gemini-3.8-flash')
+  assert.throws(() => validateSettings({ polishModel: 'invalid-no-slash' }), TypeError)
+
+  const ctx = model('你好世界')
+  await run(ctx, '嗯你好世界', { appName: 'Notes' }, { ...defaults, polishModel: 'google/gemini-3.8-flash' })
+  assert.equal(ctx.calls[0].route.provider, 'google')
+  assert.equal(ctx.calls[0].route.model, 'gemini-3.8-flash')
+})

@@ -156,9 +156,11 @@ private final class CapsuleLabel: NSTextField {
 
 private final class PassthroughView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? {
+        // hitTest(_:) receives a point in the receiver's superview coordinates;
+        // convert once into our bounds so child hitTest(_:) receives our local coordinates.
+        let local = convert(point, from: superview)
         for subview in subviews.reversed() where !subview.isHidden {
-            let converted = convert(point, to: subview)
-            if let hit = subview.hitTest(converted) { return hit }
+            if let hit = subview.hitTest(local) { return hit }
         }
         return nil
     }
@@ -189,7 +191,7 @@ private final class PassthroughView: NSView {
     private let barTint = NSView(frame: .zero)
     private let miniWave = MiniWave(frame: NSRect(x: 10, y: 7, width: 20, height: 20))
     private let barLabel = CapsuleLabel(labelWithString: "")
-    private let barCancel = PressTarget(frame: NSRect(x: 122, y: 8, width: 18, height: 18))
+    private let barCancel = PressTarget(frame: NSRect(x: 118, y: 3, width: 28, height: 28))
 
     private var mode: Mode = .assistant
     private var assistantOrigin: NSPoint?
@@ -302,10 +304,10 @@ private final class PassthroughView: NSView {
         barLabel.cell?.truncatesLastVisibleLine = true
         barGlass.addSubview(barLabel)
 
-        let cancelIcon = NSImageView(frame: barCancel.bounds.insetBy(dx: 1, dy: 1))
+        let cancelIcon = NSImageView(frame: NSRect(x: 6, y: 6, width: 16, height: 16))
         cancelIcon.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "取消 · Cancel")
-        cancelIcon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
-        cancelIcon.contentTintColor = NSColor.white.withAlphaComponent(0.45)
+        cancelIcon.symbolConfiguration = .init(pointSize: 13.5, weight: .medium)
+        cancelIcon.contentTintColor = NSColor.white.withAlphaComponent(0.55)
         barCancel.toolTip = "取消输入 · Esc"
         barCancel.addSubview(cancelIcon)
         barCancel.down = cancel
@@ -404,8 +406,8 @@ private final class PassthroughView: NSView {
         let rightInset: CGFloat = barHideCancel ? 14 : 32
         let labelY = round((h - 18) / 2)
         barLabel.frame = NSRect(x: Self.barTextX, y: labelY, width: max(20, w - Self.barTextX - rightInset), height: 18)
-        let cancelY = round((h - 18) / 2)
-        barCancel.frame = NSRect(x: w - 26, y: cancelY, width: 18, height: 18)
+        let cancelY = round((h - 28) / 2)
+        barCancel.frame = NSRect(x: w - 31, y: cancelY, width: 28, height: 28)
     }
 
     private func switchToAssistant() {

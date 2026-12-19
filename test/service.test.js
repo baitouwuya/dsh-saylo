@@ -260,3 +260,46 @@ test('voiceEnhance exposes generic registerHotkey API with validation and clean 
   assert.ok(emitted.some(([ev]) => ev === 'voice-enhance/hotkeys'))
   dispose()
 })
+
+test('replaceDshStt registers voice-enhance-stt, switches DSH default STT, restores on off and lists LLM models', async () => {
+  const { services, dispose } = host()
+  const registered = [], configured = []
+  let activePref = 'sensevoice-local'
+  services.speechToText = {
+    register(provider) { registered.push(provider); return () => {} },
+    async configure(patch) { configured.push(patch); activePref = patch.providerId },
+  }
+  services.llm = {
+    listProviders: () => [{ id: 'google', displayName: 'Gemini' }],
+    listModels: async () => [{ provider: 'google', id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' }],
+  }
+  // Re-apply service with speechToText and llm present
+  dispose()
+  const ctx2 = (() => {
+    const map = { ...services }
+    const effects = []
+    const entry = { options: { id: 'voice-enhance-settings', config: {} } }
+    const ctx = {
+      emit() {}, provide(k, v) { map[k] = v }, get: k => map[k], on() {}, effect(fn) { effects.push(fn()) },
+      agents: new Map(),
+      configEditor: { entries: () => [entry], async edit(row, change) { row.options.config = change(row.options.config); installSettings(ctx, row.options.config) } },
+      sessionController: { async prompt() {}, cancel() {} },
+      speechController: { catalog: () => ({ providers: [{ id: 'sensevoice-local', preparation: { phase: 'ready' } }], selection: { preference: activePref, providerId: activePref }, maxAudioBytes: 64 }), transcribe: async () => ({ text: 'ok' }) },
+      webServer: { register: () => () => {} },
+    }
+    installSettings(ctx, {})
+    apply(ctx)
+    return { map, dispose: () => effects.reverse().forEach(fn => fn()) }
+  })()
+
+  assert.ok(registered.some(p => p.info.id === 'voice-enhance-stt'))
+  const status = await ctx2.map.voiceEnhance.getStatus()
+  assert.deepEqual(status.availableModels, [{ value: 'google/gemini-3.8-flash', label: 'Gemini 3.8 Flash (Gemini)' }])
+
+  await ctx2.map.voiceEnhance.configure({ replaceDshStt: true })
+  assert.deepEqual(configured.at(-1), { providerId: 'voice-enhance-stt' })
+
+  await ctx2.map.voiceEnhance.configure({ replaceDshStt: false })
+  assert.deepEqual(configured.at(-1), { providerId: 'sensevoice-local' })
+  ctx2.dispose()
+})

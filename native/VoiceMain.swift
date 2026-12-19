@@ -387,7 +387,17 @@ import IOKit.hidsystem
     }
 
     private func stop() {
-        cancel("stop", notify: false)
+        if source != nil {
+            cancel("stop", notify: false)
+        } else {
+            releasing = false
+            toggleLatched = false
+            livePartial = ""
+            dictationFlow = false
+            dictationHasSelection = false
+            state = "idle"
+            render(immediateHide: true)
+        }
         send(["type": "stop"])
     }
 
