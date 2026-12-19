@@ -306,8 +306,8 @@ import IOKit.hidsystem
             : preparing ? "preparing"
             : dictating ? "dictating" : "listening"
         let useDictationBar = approval == nil && feedback == nil && (dictationFlow || ["directive", "dictating", "polishing", "pasted", "copied"].contains(effective))
-        let dirBadge = directivePhase == .transcribing ? "✦ 指令识别中… · "
-            : (!directiveText.isEmpty ? "✦ \(directiveText) · " : "")
+        let dirBadge = directivePhase == .transcribing ? "识别指令…"
+            : (!directiveText.isEmpty ? directiveText : "")
         let barContent: (String, Bool)
         switch effective {
         case "preparing":
@@ -317,13 +317,13 @@ import IOKit.hidsystem
                 ? "✦ 选中改写 · 说出要求，松开立即改写…"
                 : "✦ 风格指令 · 说出要求，松开开始正文…", false)
         case "dictating":
-            barContent = !livePartial.isEmpty ? ("\(dirBadge)\(livePartial)", false)
-                : (!dirBadge.isEmpty ? ("\(dirBadge)请说正文…", false)
+            barContent = !livePartial.isEmpty ? (livePartial, false)
+                : (!dirBadge.isEmpty ? ("请说正文…", true)
                    : (dictationHasSelection ? "选中改写 · 请说话…" : "请说话…", true))
         case "transcribing":
-            barContent = !livePartial.isEmpty ? ("\(dirBadge)\(livePartial)", false) : ("\(dirBadge)识别中…", true)
+            barContent = !livePartial.isEmpty ? (livePartial, false) : ("识别中…", true)
         case "polishing":
-            barContent = !livePartial.isEmpty ? ("\(dirBadge)\(livePartial)", false) : ("\(dirBadge)润色中…", true)
+            barContent = !livePartial.isEmpty ? (livePartial, false) : ("润色中…", true)
         case "pasted":
             barContent = !transcript.isEmpty ? (transcript, false) : ("已上屏", false)
         case "copied":
@@ -339,7 +339,7 @@ import IOKit.hidsystem
             self?.send(["type": "approval_action", "requestId": id, "optionId": option])
         }
         panel.update(state: effective, hint: approval == nil ? feedback ?? hint : hint,
-                     dictationBar: useDictationBar, barText: barContent.0, barMuted: barContent.1)
+                     dictationBar: useDictationBar, barText: barContent.0, barMuted: barContent.1, barBadge: dirBadge)
         hideTimer?.invalidate()
         hideTimer = nil
         guard enabled else {

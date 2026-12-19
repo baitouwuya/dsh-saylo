@@ -187,7 +187,9 @@ private final class PassthroughView: NSView {
     private static let barActiveHeight: CGFloat = 34
     private static let barPreparingHeight: CGFloat = 28
     private static let barMinWidth: CGFloat = 108
-    private static let barMaxWidthCap: CGFloat = 680
+    private static let barMaxWidthCap: CGFloat = 620
+    private static let badgeMaxWidthCap: CGFloat = 164
+    private static let badgeGap: CGFloat = 8
     private static let barStageHeight: CGFloat = 58
     private static let barStagePadX: CGFloat = 20
     private static let barTopMargin: CGFloat = 8
@@ -209,6 +211,13 @@ private final class PassthroughView: NSView {
     private let barLabel = CapsuleLabel(labelWithString: "")
     private let barCancel = PressTarget(frame: NSRect(x: 118, y: 3, width: 28, height: 28))
 
+    // Detached Dynamic Island-style left mini-pill for active one-turn polish directive.
+    private let badgeShadow = NSView(frame: .zero)
+    private let badgeGlass = NSVisualEffectView(frame: .zero)
+    private let badgeTint = NSView(frame: .zero)
+    private let badgeIcon = NSImageView(frame: NSRect(x: 9, y: 9, width: 14, height: 14))
+    private let badgeLabel = CapsuleLabel(labelWithString: "")
+
     private var mode: Mode = .assistant
     private var assistantOrigin: NSPoint?
     private var barScreen: NSScreen?
@@ -218,6 +227,10 @@ private final class PassthroughView: NSView {
     private var currentBarHeight: CGFloat = 34
     private var targetBarHeight: CGFloat = 34
     private var barHeightVel: CGFloat = 0
+    private var currentBadgeWidth: CGFloat = 0
+    private var targetBadgeWidth: CGFloat = 0
+    private var badgeWidthVel: CGFloat = 0
+    private var lastBadgeDisplay = ""
     private var barHideCancel = false
     private var lastBarDisplay = ""
     private var approvalView: VoiceApprovalCard?
@@ -329,6 +342,48 @@ private final class PassthroughView: NSView {
         barCancel.down = cancel
         barGlass.addSubview(barCancel)
 
+        // Detached left Dynamic Island badge capsule for active polish directive.
+        badgeShadow.isHidden = true
+        badgeShadow.wantsLayer = true
+        badgeShadow.shadow = {
+            let s = NSShadow()
+            s.shadowColor = NSColor.black.withAlphaComponent(0.38)
+            s.shadowBlurRadius = 10
+            s.shadowOffset = NSSize(width: 0, height: -2)
+            return s
+        }()
+
+        badgeGlass.appearance = NSAppearance(named: .darkAqua)
+        badgeGlass.material = .hudWindow
+        badgeGlass.blendingMode = .behindWindow
+        badgeGlass.state = .active
+        badgeGlass.wantsLayer = true
+        badgeGlass.layer?.cornerRadius = Self.barActiveHeight / 2
+        badgeGlass.layer?.masksToBounds = true
+        badgeGlass.layer?.borderColor = NSColor.systemYellow.withAlphaComponent(0.76).cgColor
+        badgeGlass.layer?.borderWidth = 1.35
+        badgeShadow.addSubview(badgeGlass)
+
+        badgeTint.wantsLayer = true
+        badgeTint.autoresizingMask = [.width, .height]
+        badgeTint.layer?.backgroundColor = NSColor.systemPurple.withAlphaComponent(0.18).cgColor
+        badgeGlass.addSubview(badgeTint)
+
+        badgeIcon.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "指令")
+        badgeIcon.symbolConfiguration = .init(pointSize: 11.5, weight: .semibold)
+        badgeIcon.contentTintColor = NSColor.systemYellow.blended(withFraction: 0.3, of: .white) ?? .systemYellow
+        badgeGlass.addSubview(badgeIcon)
+
+        badgeLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        badgeLabel.textColor = NSColor.systemYellow.blended(withFraction: 0.62, of: .white) ?? .white
+        badgeLabel.alignment = .left
+        badgeLabel.lineBreakMode = .byTruncatingTail
+        badgeLabel.maximumNumberOfLines = 1
+        badgeLabel.usesSingleLineMode = true
+        badgeLabel.cell?.truncatesLastVisibleLine = true
+        badgeGlass.addSubview(badgeLabel)
+
+        root.addSubview(badgeShadow)
         root.addSubview(barShadow)
     }
 
@@ -338,6 +393,11 @@ private final class PassthroughView: NSView {
             animation = nil
             barScreen = nil
             lastBarDisplay = ""
+            lastBadgeDisplay = ""
+            currentBadgeWidth = 0
+            targetBadgeWidth = 0
+            badgeWidthVel = 0
+            badgeShadow.isHidden = true
             orderOut(nil)
             return
         }
@@ -348,13 +408,16 @@ private final class PassthroughView: NSView {
             if mode == .dictationBar {
                 barWidthVel = 0
                 barHeightVel = 0
+                badgeWidthVel = 0
                 let startY = barShadow.frame.origin.y
                 barShadow.frame.origin.y = startY + 5
+                badgeShadow.frame.origin.y = startY + 5
                 NSAnimationContext.runAnimationGroup { ctx in
                     ctx.duration = 0.16
                     ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                     animator().alphaValue = 1
                     barShadow.animator().frame.origin.y = startY
+                    badgeShadow.animator().frame.origin.y = startY
                 }
             } else {
                 NSAnimationContext.runAnimationGroup { ctx in
@@ -386,17 +449,23 @@ private final class PassthroughView: NSView {
         let k: CGFloat = 260, c: CGFloat = 32
         let dw = targetBarWidth - currentBarWidth
         let dh = targetBarHeight - currentBarHeight
-        if abs(dw) > 0.15 || abs(barWidthVel) > 0.5 || abs(dh) > 0.15 || abs(barHeightVel) > 0.5 {
+        let db = targetBadgeWidth - currentBadgeWidth
+        if abs(dw) > 0.15 || abs(barWidthVel) > 0.5 || abs(dh) > 0.15 || abs(barHeightVel) > 0.5
+            || abs(db) > 0.15 || abs(badgeWidthVel) > 0.5 {
             barWidthVel += (dw * k - barWidthVel * c) * dt
             currentBarWidth += barWidthVel * dt
             barHeightVel += (dh * k - barHeightVel * c) * dt
             currentBarHeight += barHeightVel * dt
+            badgeWidthVel += (db * k - badgeWidthVel * c) * dt
+            currentBadgeWidth = max(0, currentBadgeWidth + badgeWidthVel * dt)
             layoutBarPill()
-        } else if currentBarWidth != targetBarWidth || currentBarHeight != targetBarHeight {
+        } else if currentBarWidth != targetBarWidth || currentBarHeight != targetBarHeight || currentBadgeWidth != targetBadgeWidth {
             currentBarWidth = targetBarWidth
             currentBarHeight = targetBarHeight
+            currentBadgeWidth = targetBadgeWidth
             barWidthVel = 0
             barHeightVel = 0
+            badgeWidthVel = 0
             layoutBarPill()
         }
     }
@@ -409,10 +478,33 @@ private final class PassthroughView: NSView {
         let stageH = root.bounds.height
         let w = round(currentBarWidth)
         let h = round(currentBarHeight)
-        let x = round((stageW - w) / 2)
+        let bw = round(currentBadgeWidth)
+        let showBadge = bw >= 8
+        let gap = showBadge ? round(Self.badgeGap * min(1, currentBadgeWidth / 28)) : 0
+        let totalW = (showBadge ? bw + gap : 0) + w
+        let startX = round((stageW - totalW) / 2)
         // Pin the top edge cleanly at barTopMargin below the menu bar so height changes bloom downward smoothly.
         let y = round(stageH - Self.barTopMargin - h)
-        let pillRect = NSRect(x: x, y: y, width: w, height: h)
+
+        if showBadge {
+            badgeShadow.isHidden = false
+            badgeShadow.alphaValue = min(1, currentBadgeWidth / 34)
+            let badgeRect = NSRect(x: startX, y: y, width: bw, height: h)
+            badgeShadow.frame = badgeRect
+            badgeGlass.frame = NSRect(origin: .zero, size: badgeRect.size)
+            badgeGlass.layer?.cornerRadius = h / 2
+            badgeTint.frame = badgeGlass.bounds
+            let iconY = round((h - 14) / 2)
+            badgeIcon.frame = NSRect(x: 10, y: iconY, width: 14, height: 14)
+            let bLabelY = round((h - 16) / 2)
+            badgeLabel.frame = NSRect(x: 27, y: bLabelY, width: max(8, bw - 37), height: 16)
+        } else {
+            badgeShadow.isHidden = true
+            badgeShadow.alphaValue = 0
+        }
+
+        let mainX = showBadge ? startX + bw + gap : startX
+        let pillRect = NSRect(x: mainX, y: y, width: w, height: h)
         barShadow.frame = pillRect
         barGlass.frame = NSRect(origin: .zero, size: pillRect.size)
         barGlass.layer?.cornerRadius = h / 2
@@ -431,6 +523,7 @@ private final class PassthroughView: NSView {
         mode = .assistant
         barScreen = nil
         barShadow.isHidden = true
+        badgeShadow.isHidden = true
         assistantGlass.isHidden = false
         hasShadow = true
         isMovableByWindowBackground = true
@@ -478,14 +571,14 @@ private final class PassthroughView: NSView {
         miniWave.rms = value
     }
 
-    private func updateDictationBar(state: String, text: String, muted: Bool) {
+    private func updateDictationBar(state: String, text: String, muted: Bool, badge: String) {
         let entering = mode != .dictationBar
         let activeScreen = barScreen ?? NSScreen.main ?? NSScreen.screens.first
         if barScreen == nil { barScreen = activeScreen }
         guard let visible = activeScreen?.visibleFrame else { return }
 
-        let maxWidth = min(Self.barMaxWidthCap, max(360, floor(visible.width * 0.56)))
-        let stageWidth = maxWidth + Self.barStagePadX * 2
+        let maxWidth = min(Self.barMaxWidthCap, max(320, floor(visible.width * 0.50)))
+        let stageWidth = min(visible.width - 16, maxWidth + Self.badgeMaxWidthCap + Self.badgeGap + Self.barStagePadX * 2)
         let stageRect = NSRect(
             x: round(visible.midX - stageWidth / 2),
             y: round(visible.maxY - Self.barStageHeight),
@@ -583,18 +676,35 @@ private final class PassthroughView: NSView {
         }
         targetBarHeight = state == "preparing" ? Self.barPreparingHeight : Self.barActiveHeight
 
+        let cleanBadge = badge.trimmingCharacters(in: .whitespacesAndNewlines)
+        let showBadgeForState = !cleanBadge.isEmpty && ["dictating", "transcribing", "polishing"].contains(state)
+        if showBadgeForState {
+            if cleanBadge != lastBadgeDisplay {
+                lastBadgeDisplay = cleanBadge
+                badgeLabel.stringValue = cleanBadge
+                badgeLabel.toolTip = cleanBadge
+            }
+            let bFont = badgeLabel.font ?? NSFont.systemFont(ofSize: 12, weight: .semibold)
+            let bTextW = ceil((cleanBadge as NSString).size(withAttributes: [.font: bFont]).width) + 4
+            targetBadgeWidth = min(Self.badgeMaxWidthCap, max(58, 27 + bTextW + 12))
+        } else {
+            targetBadgeWidth = 0
+        }
+
         if entering || !isVisible {
             currentBarWidth = targetBarWidth
             currentBarHeight = targetBarHeight
+            currentBadgeWidth = targetBadgeWidth
             barWidthVel = 0
             barHeightVel = 0
+            badgeWidthVel = 0
             layoutBarPill()
         }
     }
 
-    func update(state: String, hint: String, dictationBar: Bool = false, barText: String = "", barMuted: Bool = false) {
+    func update(state: String, hint: String, dictationBar: Bool = false, barText: String = "", barMuted: Bool = false, barBadge: String = "") {
         if dictationBar && displayed == nil {
-            updateDictationBar(state: state, text: barText, muted: barMuted)
+            updateDictationBar(state: state, text: barText, muted: barMuted, badge: barBadge)
             return
         }
         switchToAssistant()
