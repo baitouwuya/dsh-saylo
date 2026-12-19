@@ -90,8 +90,8 @@ test('WAV upload, native PCM and Stop use the same coordinator; disabling invali
     'transcribing', 'steering', 'idle', 'listening', 'idle'])
   assert.equal(updates[2].lastTranscript, 'test')
   const controls = emitted.filter(([name]) => name !== 'voice-enhance/status')
-  assert.deepEqual(controls.map(e => e[0]), ['voice-enhance/before-steer', 'voice-enhance/stop', 'voice-enhance/settings'])
-  assert.equal(controls[2][1].enabled, false)
+  assert.deepEqual(controls.map(e => e[0]), ['voice-enhance/ready', 'voice-enhance/before-steer', 'voice-enhance/stop', 'voice-enhance/settings'])
+  assert.equal(controls[3][1].enabled, false)
   assert.equal(spawn.mock.callCount(), 0)
   assert.equal((await request({ action: 'listen' })).code, 409)
   dispose(); assert.equal(services.route, undefined)
@@ -243,5 +243,20 @@ test('rewrite is sessionless and records the transformed result; Stop during pol
   await pending
   assert.deepEqual(pasted, ['你好，世界！'])
   assert.deepEqual(prompts, [])
+  dispose()
+})
+
+test('voiceEnhance exposes generic registerHotkey API with validation and clean unregister', async () => {
+  const { services, emitted, dispose } = host()
+  const c = services.voiceEnhance
+  assert.deepEqual(c.registeredHotkeys(), [])
+  const off = c.registerHotkey({ id: 'ext-plugin', label: 'External', hotkey: 'right_option', triggerMode: 'hold', action: 'agent' })
+  assert.deepEqual(c.registeredHotkeys(), [{ id: 'ext-plugin', label: 'External', hotkey: 'right_option', triggerMode: 'hold', action: 'agent' }])
+  assert.equal((await c.getStatus()).externalHotkeys.length, 1)
+  assert.throws(() => c.registerHotkey({ id: '', hotkey: 'f5' }), TypeError)
+  assert.throws(() => c.registerHotkey({ id: 'x', hotkey: 'cmd+z' }), TypeError)
+  off()
+  assert.deepEqual(c.registeredHotkeys(), [])
+  assert.ok(emitted.some(([ev]) => ev === 'voice-enhance/hotkeys'))
   dispose()
 })

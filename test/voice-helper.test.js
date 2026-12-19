@@ -265,25 +265,31 @@ test('auto-release is bound to the native hold, never submits twice and ignores 
   assert.deepEqual(warnings, [])
 })
 
-test('Desktop Control voiceHotkey overrides secondary binding and guards against hotkey conflicts', async t => {
+test('external registerHotkey API binds secondary hotkey generically and guards against conflicts', async t => {
+  let external = []
   const { ctx, children: [p], warnings } = fixture(t, {
-    overrides: { settings: () => ({ ...defaults, inputMode: 'dictation', pttHotkey: 'f5', triggerMode: 'toggle', secondaryHotkey: 'off' }) },
+    overrides: {
+      settings: () => ({ ...defaults, inputMode: 'dictation', pttHotkey: 'f5', triggerMode: 'toggle', secondaryHotkey: 'off' }),
+      registeredHotkeys: () => external,
+    },
   })
   await until(() => p.messages.length === 3)
   assert.equal(p.messages[0].pttHotkey, 'f5')
   assert.equal(p.messages[0].secondaryHotkey, 'off')
 
-  ctx.emit('cua-copilot/settings', { enabled: true, voiceHotkey: 'right_option', voiceTriggerMode: 'hold' })
+  external = [{ id: 'consumer-plugin', label: 'Consumer', hotkey: 'right_option', triggerMode: 'hold', action: 'agent' }]
+  ctx.emit('voice-enhance/hotkeys', external)
   await until(() => p.messages.length === 4)
   assert.equal(p.messages[3].pttHotkey, 'f5')
   assert.equal(p.messages[3].secondaryHotkey, 'right_option')
   assert.equal(p.messages[3].secondaryTriggerMode, 'hold')
   assert.equal(p.messages[3].secondaryAction, 'agent')
 
-  // Conflict with Voice Input hotkey (f5) warns and keeps Voice Input binding intact.
-  ctx.emit('cua-copilot/settings', { enabled: true, voiceHotkey: 'f5', voiceTriggerMode: 'hold' })
+  // Conflict with primary hotkey (f5) warns and keeps primary binding intact.
+  external = [{ id: 'consumer-plugin', label: 'Consumer', hotkey: 'f5', triggerMode: 'hold', action: 'agent' }]
+  ctx.emit('voice-enhance/hotkeys', external)
   await until(() => p.messages.length === 5)
   assert.equal(p.messages[4].pttHotkey, 'f5')
   assert.equal(p.messages[4].secondaryHotkey, 'off')
-  assert.ok(warnings.some(w => /conflicts with Voice Input hotkey/.test(w)))
+  assert.ok(warnings.some(w => /conflicts with primary hotkey/.test(w)))
 })
