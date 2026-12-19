@@ -157,3 +157,24 @@ test('all settings have bilingual controls and mode badges identify the last des
   assert.match(view.text, /DSH chat.*Mail.*hello/)
   f.dispose()
 })
+
+test('guided voiceprint enrollment displays reading prompt, records via click start/finish and advances prompts', async () => {
+  const f = desktop()
+  f.status.voiceprint = { voiceprintReady: true, enrolled: false, sampleCount: 0, engine: 'rust' }
+  f.render(); await tick()
+  f.render().button('开始录制机主声纹').onClick()
+  let view = f.render()
+  assert.match(view.text, /朗读示例 1 \/ 3/)
+  assert.match(view.text, /你好，今天天气很不错/)
+
+  // Start reading -> shows finish button -> click finish -> uploads WAV with enroll header
+  view.button('开始朗读').onClick(); await tick()
+  view = f.render()
+  assert.match(view.text, /正在录音/)
+  view.button('念完了，保存本句').onClick(); await tick(); await tick()
+  const upload = f.calls.find(c => c.action === 'audio')
+  assert.ok(upload)
+  assert.equal(upload.headers['x-voice-enhance-action'], 'enroll')
+  assert.match(f.render().text, /朗读示例 2 \/ 3/)
+  f.dispose()
+})
