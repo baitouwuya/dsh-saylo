@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, mkdirSync } from 'node:fs'
+import { copyFileSync, mkdirSync, renameSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { audioCoreBinary } from '../lib/audio-core.js'
@@ -16,5 +16,8 @@ execFileSync('cargo', ['build', '--release', '--locked', '--target-dir', 'target
   cwd, stdio: 'inherit', env,
 })
 mkdirSync(dirname(output), { recursive: true })
-copyFileSync(join(cwd, 'target', 'release', binary), output)
+// Atomic replace creates a fresh APFS inode so Apple Silicon macOS never CS_KILLs a running binary's vnode.
+const staged = `${output}.tmp`
+copyFileSync(join(cwd, 'target', 'release', binary), staged)
+renameSync(staged, output)
 console.log(`Built ${output}`)

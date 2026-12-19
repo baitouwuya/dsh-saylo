@@ -72,8 +72,13 @@ pub fn enroll(models: &mut Models, path: &Path, samples: Vec<f32>) -> Result<Val
     Ok(result)
 }
 
-/// Shared by WAV and live processing. Only verified owner audio needs to be
-/// retained; no full-turn replay or second pass through CAM++ at finish.
+struct ScoredSegment {
+    score: f32,
+    samples: Vec<f32>,
+}
+
+/// Shared by WAV and live processing. Evaluates owner verification with retroactive
+/// turn-level hysteresis so softer clauses in a verified owner's sentence are never amputated.
 pub struct Segments {
     owner: Option<Voiceprint>,
     threshold: f32,
@@ -82,7 +87,7 @@ pub struct Segments {
     kept: usize,
     speech_samples: usize,
     best: Option<f32>,
-    owner_pcm: Vec<f32>,
+    scored: Vec<ScoredSegment>,
 }
 
 impl Segments {
@@ -102,7 +107,7 @@ impl Segments {
             kept: 0,
             speech_samples: 0,
             best: None,
-            owner_pcm: vec![],
+            scored: vec![],
         })
     }
 
@@ -125,30 +130,53 @@ impl Segments {
             }
             let embedding = speaker.context("CAM++ unavailable")?.embedding(samples)?;
             let score = owner.score(&embedding);
-            let owner_already_verified = self.kept > 0;
             self.best = Some(self.best.map_or(score, |best| best.max(score)));
-            // Short-word grace (<1.0s) plus turn-level owner hysteresis: once the owner is already
-            // verified in this hold, softer/faster continuation clauses must not be amputated mid-sentence.
-            let threshold = if owner_already_verified {
-                (self.threshold - 0.14).max(0.22)
-            } else if samples.len() < 16_000 {
-                (self.threshold - 0.10).max(0.24)
-            } else {
-                self.threshold
-            };
-            if score < threshold {
-                return Ok(());
-            }
-            const PAD: usize = RATE as usize * 120 / 1000;
-            if self.owner_pcm.is_empty() {
-                self.owner_pcm.resize(PAD, 0.);
-            }
-            self.owner_pcm.extend_from_slice(samples);
-            self.owner_pcm.resize(self.owner_pcm.len() + PAD, 0.);
+            self.scored.push(ScoredSegment {
+                score,
+                samples: samples.to_vec(),
+            });
+            return Ok(());
         }
         self.kept += 1;
         self.speech_samples += samples.len();
         Ok(())
+    }
+
+    fn resolve_owner(&self) -> (usize, usize, Vec<f32>) {
+        if self.owner.is_none() {
+            return (self.kept, self.speech_samples, vec![]);
+        }
+        let owner_verified = self.scored.iter().any(|seg| {
+            let need = if seg.samples.len() < 16_000 {
+                (self.threshold - 0.10).max(0.24)
+            } else {
+                self.threshold
+            };
+            seg.score >= need
+        });
+        if !owner_verified {
+            return (0, 0, vec![]);
+        }
+        // Once ANY segment in this turn proves it is the owner, keep all continuation segments
+        // above the relaxed floor so softer/faster clauses are never dropped mid-sentence.
+        let cont_floor = (self.threshold - 0.14).max(0.22);
+        const PAD: usize = RATE as usize * 120 / 1000;
+        let mut kept = 0usize;
+        let mut speech_samples = 0usize;
+        let mut pcm = vec![];
+        for seg in &self.scored {
+            if seg.score < cont_floor {
+                continue;
+            }
+            if pcm.is_empty() {
+                pcm.resize(PAD, 0.);
+            }
+            pcm.extend_from_slice(&seg.samples);
+            pcm.resize(pcm.len() + PAD, 0.);
+            kept += 1;
+            speech_samples += seg.samples.len();
+        }
+        (kept, speech_samples, pcm)
     }
 
     pub fn score(&self) -> Option<f64> {
@@ -156,27 +184,28 @@ impl Segments {
             .map(|s| (f64::from(s) * 1000.).round_ties_even() / 1000.)
     }
 
-    fn summary(&self) -> Value {
+    fn summary_with(&self, kept: usize, speech_samples: usize) -> Value {
         let filtered = if self.total == 0 {
             Some("no_speech")
-        } else if self.kept == 0 {
+        } else if kept == 0 {
             Some("non_owner")
         } else {
             None
         };
-        let seconds = self.speech_samples as f64 / f64::from(RATE);
+        let seconds = speech_samples as f64 / f64::from(RATE);
         json!({
-            "filtered": filtered, "speakerScore": self.score(), "keptSegments": self.kept,
+            "filtered": filtered, "speakerScore": self.score(), "keptSegments": kept,
             "totalSegments": self.total, "speechSeconds": (seconds * 1000.).round() / 1000.,
         })
     }
 
     pub fn stream_summary(&self) -> Result<Value> {
-        let mut result = self.summary();
-        let all_kept = self.kept != 0 && self.kept == self.total;
+        let (kept, speech_samples, owner_pcm) = self.resolve_owner();
+        let mut result = self.summary_with(kept, speech_samples);
+        let all_kept = kept != 0 && kept == self.total;
         result["allSegmentsKept"] = json!(all_kept);
-        if !all_kept && self.kept > 0 {
-            result["ownerWavBase64"] = Value::String(audio::wav_base64(&self.owner_pcm)?);
+        if !all_kept && kept > 0 {
+            result["ownerWavBase64"] = Value::String(audio::wav_base64(&owner_pcm)?);
         }
         Ok(result)
     }
@@ -207,11 +236,12 @@ pub fn preprocess(
             |seg| segments.accept(seg, models.speaker.as_ref()),
         )?;
     }
-    let mut result = segments.summary();
+    let (kept, speech_samples, owner_pcm) = segments.resolve_owner();
+    let mut result = segments.summary_with(kept, speech_samples);
     result["filterSeconds"] = json!(start.elapsed().as_secs_f64());
-    if segments.kept > 0 {
+    if kept > 0 {
         let audio = if segments.owner.is_some() {
-            &segments.owner_pcm
+            &owner_pcm
         } else {
             &clean
         };

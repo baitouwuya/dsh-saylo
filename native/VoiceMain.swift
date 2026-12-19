@@ -148,7 +148,7 @@ import IOKit.hidsystem
             holdDirective = msg["holdDirective"] as? Bool ?? true
             cancelEmptyDirective = msg["cancelEmptyDirective"] as? Bool ?? true
             let nextHistoryKey = enabled ? msg["historyHotkey"] as? String ?? "double_f5" : "off"
-            let aec = msg["hardwareAec"] as? Bool ?? false
+            let aec = msg["hardwareAec"] as? Bool ?? true
             capture.setHardwareAec(aec)
             if next != hotkey || second != secondary || nextHistoryKey != historyHotkey || !enabled {
                 cancel("settings")
@@ -257,8 +257,17 @@ import IOKit.hidsystem
             if isActive(prevState) && !isActive(state) { startCooldown() }
             refreshWarmth()
             if noKeys && isActive(prevState) != isActive(state) { monitor() }
+            let lastFiltered = msg["lastFiltered"] as? String ?? ""
             let silentFinish = prevState == "transcribing" && state == "idle" && problem.isEmpty && transcript == prevTranscript
-            render(immediateHide: silentFinish || prevState == "pasted" || prevState == "copied")
+            if silentFinish && lastFiltered == "non_owner" {
+                let scoreText = (msg["lastSpeakerScore"] as? Double).map { String(format: " (%.2f)", $0) } ?? ""
+                problem = "声纹未匹配\(scoreText) · 可在声纹页调低阈值"
+                state = "error"
+                dictationFlow = true
+                render()
+            } else {
+                render(immediateHide: silentFinish || prevState == "pasted" || prevState == "copied")
+            }
         case "stop": cancel("host", notify: false)
         case "hide": cancel("hidden"); hideTimer?.invalidate(); hideTimer = nil; wasActive = false; if NSScreen.main != nil { panel.show(false) }
         case "show": if enabled, NSScreen.main != nil { hideTimer?.invalidate(); hideTimer = nil; panel.show(true) }

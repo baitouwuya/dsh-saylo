@@ -63,7 +63,7 @@ function fixture(t, { stubborn, overrides, ...options } = {}) {
 test('native NDJSON handles split/coalesced frames, submits PCM once and forwards status, settings and focus', async t => {
   const { ctx, children: [p], calls } = fixture(t)
   await until(() => p.messages.length === 3)
-  assert.deepEqual(p.messages, [{ type: 'settings', enabled: true, floatingWidget: true, soundCues: true, hardwareAec: false, holdDirective: true, cancelEmptyDirective: true, historyHotkey: 'double_f5', inputMode: 'dictation', pttHotkey: 'f5',
+  assert.deepEqual(p.messages, [{ type: 'settings', enabled: true, floatingWidget: true, soundCues: true, hardwareAec: true, holdDirective: true, cancelEmptyDirective: true, historyHotkey: 'double_f5', inputMode: 'dictation', pttHotkey: 'f5',
     triggerMode: 'toggle', secondaryHotkey: 'off', secondaryAction: 'agent', screenContext: true, micWarmMode: 'smart', voiceApproval: true },
     { type: 'status', state: 'idle' }, { type: 'approval', approval: null }])
   p.send(start.slice(0, 7))

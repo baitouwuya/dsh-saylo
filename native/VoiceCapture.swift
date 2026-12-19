@@ -142,7 +142,7 @@ final class SoftAGC: @unchecked Sendable {
     private var timer: Timer?
     private var tail: Task<Void, Never>?
     private var keepWarm = false
-    private var hardwareAec = false
+    private var hardwareAec = true
     var suppressChunks = false
     var onReady: () -> Void = {}
     var onLevel: (CGFloat) -> Void = { _ in }
