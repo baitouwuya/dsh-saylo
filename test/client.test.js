@@ -167,7 +167,7 @@ test('guided voiceprint enrollment displays reading prompt, records via click st
   view.button('声纹与降噪').onClick()
   view = f.render()
   assert.equal(view.button('声纹与降噪')['aria-selected'], true)
-  view.button('开始录制机主声纹').onClick()
+  view.button('手动朗读快速采集').onClick()
   view = f.render()
   assert.match(view.text, /朗读示例 1 \/ 3/)
   assert.match(view.text, /你好，今天天气很不错/)

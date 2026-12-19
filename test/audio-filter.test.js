@@ -83,6 +83,8 @@ test('sttProviders exposes voiceprint status, enroll/clear and forwards audio fi
       voiceprintReady: true,
       enrolled: false,
       sampleCount: 0,
+      maxSamples: 24,
+      readyForLock: false,
       updatedAt: null,
     })
 

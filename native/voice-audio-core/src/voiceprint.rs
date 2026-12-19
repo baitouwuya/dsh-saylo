@@ -8,6 +8,7 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 pub const DIM: usize = 192;
+pub const MAX_SAMPLES: usize = 24;
 pub const MODEL: &str = "campplus_zh_en.onnx";
 
 #[derive(Serialize, Deserialize)]
@@ -75,17 +76,9 @@ impl Voiceprint {
         self.samples.len()
     }
 
-    pub fn enroll(path: &Path, mut embedding: Vec<f32>, duration_sec: f64) -> Result<Self> {
-        let mut samples = Self::load(path)?.map(|vp| vp.samples).unwrap_or_default();
+    fn save_samples(path: &Path, mut samples: Vec<Sample>) -> Result<Self> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-        round_embedding(&mut embedding);
-        samples.push(Sample {
-            id: Uuid::new_v4().simple().to_string()[..10].to_owned(),
-            created_at: now,
-            duration_sec,
-            embedding,
-        });
-        samples.drain(..samples.len().saturating_sub(5));
+        samples.drain(..samples.len().saturating_sub(MAX_SAMPLES));
         let mut centroid = vec![0.0; DIM];
         for sample in &samples {
             for (dst, src) in centroid.iter_mut().zip(&sample.embedding) {
@@ -109,6 +102,51 @@ impl Voiceprint {
         file.write_all(&serde_json::to_vec(&vp)?)?;
         file.persist(path)?;
         Ok(vp)
+    }
+
+    pub fn enroll(path: &Path, mut embedding: Vec<f32>, duration_sec: f64) -> Result<Self> {
+        let mut samples = Self::load(path)?.map(|vp| vp.samples).unwrap_or_default();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        round_embedding(&mut embedding);
+        samples.push(Sample {
+            id: Uuid::new_v4().simple().to_string()[..10].to_owned(),
+            created_at: now,
+            duration_sec,
+            embedding,
+        });
+        Self::save_samples(path, samples)
+    }
+
+    /// Continuously adapts the owner's voiceprint from real daily dictations (up to 24 diverse
+    /// embeddings covering different rooms, microphones, volumes, and languages).
+    pub fn adapt(path: &Path, mut embedding: Vec<f32>, duration_sec: f64) -> Result<(Self, bool)> {
+        let existing = Self::load(path)?;
+        if let Some(ref vp) = existing {
+            let max_sim = vp.max_sample_cosine(&embedding);
+            // Rapidly collect the first 8 samples; once mature, only absorb genuinely novel
+            // acoustic variations so diverse environments are retained without drift.
+            let novelty_cap = if vp.samples.len() >= MAX_SAMPLES { 0.92 } else { 0.94 };
+            if vp.samples.len() >= 8 && max_sim >= novelty_cap {
+                return Ok((existing.unwrap(), false));
+            }
+        }
+        let mut samples = existing.map(|vp| vp.samples).unwrap_or_default();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        round_embedding(&mut embedding);
+        samples.push(Sample {
+            id: Uuid::new_v4().simple().to_string()[..10].to_owned(),
+            created_at: now,
+            duration_sec,
+            embedding,
+        });
+        Ok((Self::save_samples(path, samples)?, true))
+    }
+
+    pub fn max_sample_cosine(&self, unit: &[f32]) -> f32 {
+        let cosine = |v: &[f32]| dot(unit, v) / dot(v, v).sqrt().max(1e-12);
+        self.samples
+            .iter()
+            .fold(0.0f32, |best, sample| best.max(cosine(&sample.embedding)))
     }
 
     pub fn clear(path: &Path) -> Result<()> {
@@ -147,7 +185,7 @@ mod tests {
     fn python_schema_round_trip_centroid_sample_score_and_clear() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested/voiceprint.json");
-        for i in 0..6 {
+        for i in 0..(MAX_SAMPLES + 2) {
             let mut v = vec![0.; DIM];
             v[i] = 1.;
             Voiceprint::enroll(&path, v, 1.25).unwrap();
@@ -160,10 +198,22 @@ mod tests {
         assert!(raw["samples"][0]["createdAt"].is_u64());
         assert_eq!(raw["samples"][0]["id"].as_str().unwrap().len(), 10);
         let vp = Voiceprint::load(&path).unwrap().unwrap();
-        assert_eq!(vp.count(), 5);
+        assert_eq!(vp.count(), MAX_SAMPLES);
         assert_eq!(vp.centroid[0], 0.);
         assert!((dot(&vp.centroid, &vp.centroid) - 1.).abs() < 1e-5);
         assert_eq!(vp.score(&vp.samples[0].embedding), 0.97);
+
+        // Near-duplicate embedding is skipped by adapt() once mature (>=8 samples)
+        let dup = vp.samples[0].embedding.clone();
+        let (_, adapted_dup) = Voiceprint::adapt(&path, dup, 1.8).unwrap();
+        assert!(!adapted_dup);
+        // Novel embedding is absorbed into the rolling 24-sample bank
+        let mut novel = vec![0.; DIM];
+        novel[DIM - 1] = 1.;
+        let (vp2, adapted_novel) = Voiceprint::adapt(&path, novel, 1.8).unwrap();
+        assert!(adapted_novel);
+        assert_eq!(vp2.count(), MAX_SAMPLES);
+
         Voiceprint::clear(&path).unwrap();
         assert!(Voiceprint::load(&path).unwrap().is_none());
     }

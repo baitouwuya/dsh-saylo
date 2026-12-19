@@ -60,7 +60,7 @@ impl Stream {
         pause_ms: i32,
     ) -> Result<Self> {
         let segments = Segments::new(models, path, &options)?;
-        let denoise = options.noise_suppression || options.speaker_lock;
+        let denoise = options.noise_suppression || options.speaker_lock || options.auto_voiceprint;
         if denoise {
             models.reset_online();
         }

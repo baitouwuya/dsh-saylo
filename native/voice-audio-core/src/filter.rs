@@ -4,7 +4,7 @@ use crate::voiceprint::Voiceprint;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 #[derive(Deserialize)]
@@ -12,6 +12,7 @@ use std::time::Instant;
 pub struct Options {
     pub noise_suppression: bool,
     pub speaker_lock: bool,
+    pub auto_voiceprint: bool,
     speaker_threshold: f32,
 }
 
@@ -20,6 +21,7 @@ impl Default for Options {
         Self {
             noise_suppression: true,
             speaker_lock: false,
+            auto_voiceprint: false,
             speaker_threshold: 0.45,
         }
     }
@@ -75,12 +77,16 @@ pub fn enroll(models: &mut Models, path: &Path, samples: Vec<f32>) -> Result<Val
 struct ScoredSegment {
     score: f32,
     samples: Vec<f32>,
+    embedding: Vec<f32>,
 }
 
 /// Shared by WAV and live processing. Evaluates owner verification with retroactive
-/// turn-level hysteresis so softer clauses in a verified owner's sentence are never amputated.
+/// turn-level hysteresis and continuously adapts the owner voiceprint from real daily speech.
 pub struct Segments {
+    path: PathBuf,
     owner: Option<Voiceprint>,
+    enforce_lock: bool,
+    auto_adapt: bool,
     threshold: f32,
     bypass: bool,
     total: usize,
@@ -92,15 +98,25 @@ pub struct Segments {
 
 impl Segments {
     pub fn new(models: &Models, path: &Path, options: &Options) -> Result<Self> {
-        let owner = if options.speaker_lock && models.speaker.is_some() && models.live_vad.is_some()
-        {
+        let can_embed = models.speaker.is_some() && models.live_vad.is_some();
+        let owner = if (options.speaker_lock || options.auto_voiceprint) && can_embed {
             Voiceprint::load(path)?
         } else {
             None
         };
-        let bypass = models.live_vad.is_none() || (!options.noise_suppression && owner.is_none());
+        // Only enforce strict blocking once we have a real voiceprint (or >=3 samples when auto-bootstrapping).
+        let enforce_lock = options.speaker_lock
+            && owner
+                .as_ref()
+                .is_some_and(|vp| !options.auto_voiceprint || vp.count() >= 3);
+        let auto_adapt = options.auto_voiceprint && can_embed;
+        let bypass =
+            models.live_vad.is_none() || (!options.noise_suppression && !enforce_lock && !auto_adapt);
         Ok(Self {
+            path: path.to_path_buf(),
             owner,
+            enforce_lock,
+            auto_adapt,
             threshold: options.speaker_threshold.clamp(0.2, 0.85),
             bypass,
             total: 0,
@@ -124,18 +140,24 @@ impl Segments {
             return Ok(());
         }
         self.total += 1;
-        if let Some(owner) = &self.owner {
-            if samples.len() < 1600 {
+        if self.enforce_lock || self.auto_adapt {
+            if samples.len() >= 1600
+                && let Some(speaker) = speaker
+            {
+                let embedding = speaker.embedding(samples)?;
+                let score = self.owner.as_ref().map_or(1.0, |vp| vp.score(&embedding));
+                if self.owner.is_some() {
+                    self.best = Some(self.best.map_or(score, |best| best.max(score)));
+                }
+                self.scored.push(ScoredSegment {
+                    score,
+                    samples: samples.to_vec(),
+                    embedding,
+                });
+            }
+            if self.enforce_lock {
                 return Ok(());
             }
-            let embedding = speaker.context("CAM++ unavailable")?.embedding(samples)?;
-            let score = owner.score(&embedding);
-            self.best = Some(self.best.map_or(score, |best| best.max(score)));
-            self.scored.push(ScoredSegment {
-                score,
-                samples: samples.to_vec(),
-            });
-            return Ok(());
         }
         self.kept += 1;
         self.speech_samples += samples.len();
@@ -143,7 +165,7 @@ impl Segments {
     }
 
     fn resolve_owner(&self) -> (usize, usize, Vec<f32>) {
-        if self.owner.is_none() {
+        if !self.enforce_lock {
             return (self.kept, self.speech_samples, vec![]);
         }
         let owner_verified = self.scored.iter().any(|seg| {
@@ -179,6 +201,38 @@ impl Segments {
         (kept, speech_samples, pcm)
     }
 
+    fn maybe_adapt(&self, all_kept: bool) -> (usize, bool) {
+        let count = self.owner.as_ref().map_or(0, Voiceprint::count);
+        if !self.auto_adapt || !all_kept {
+            return (count, false);
+        }
+        // Pick the longest clean segment (>= 1.2s for bootstrap, >= 1.5s for ongoing adaptation).
+        let min_samples = if count < 3 { 19_200 } else { 24_000 };
+        let Some(best_seg) = self
+            .scored
+            .iter()
+            .filter(|s| s.samples.len() >= min_samples)
+            .max_by_key(|s| s.samples.len())
+        else {
+            return (count, false);
+        };
+        let min_score = if count == 0 {
+            0.0
+        } else if count < 3 {
+            0.35
+        } else {
+            self.threshold
+        };
+        if best_seg.score < min_score {
+            return (count, false);
+        }
+        let dur = (best_seg.samples.len() as f64 / f64::from(RATE) * 100.).round_ties_even() / 100.;
+        match Voiceprint::adapt(&self.path, best_seg.embedding.clone(), dur) {
+            Ok((vp, adapted)) => (vp.count(), adapted),
+            Err(_) => (count, false),
+        }
+    }
+
     pub fn score(&self) -> Option<f64> {
         self.best
             .map(|s| (f64::from(s) * 1000.).round_ties_even() / 1000.)
@@ -203,7 +257,10 @@ impl Segments {
         let (kept, speech_samples, owner_pcm) = self.resolve_owner();
         let mut result = self.summary_with(kept, speech_samples);
         let all_kept = kept != 0 && kept == self.total;
+        let (sample_count, adapted) = self.maybe_adapt(all_kept);
         result["allSegmentsKept"] = json!(all_kept);
+        result["voiceprintSamples"] = json!(sample_count);
+        result["voiceprintAdapted"] = json!(adapted);
         if !all_kept && kept > 0 {
             result["ownerWavBase64"] = Value::String(audio::wav_base64(&owner_pcm)?);
         }
@@ -219,7 +276,7 @@ pub fn preprocess(
 ) -> Result<Value> {
     let start = Instant::now();
     let mut segments = Segments::new(models, path, &options)?;
-    let clean = if options.noise_suppression || segments.owner.is_some() {
+    let clean = if options.noise_suppression || segments.enforce_lock || segments.auto_adapt {
         models.offline(pcm)?
     } else {
         pcm
@@ -237,10 +294,14 @@ pub fn preprocess(
         )?;
     }
     let (kept, speech_samples, owner_pcm) = segments.resolve_owner();
+    let all_kept = kept != 0 && kept == segments.total;
+    let (sample_count, adapted) = segments.maybe_adapt(all_kept);
     let mut result = segments.summary_with(kept, speech_samples);
     result["filterSeconds"] = json!(start.elapsed().as_secs_f64());
+    result["voiceprintSamples"] = json!(sample_count);
+    result["voiceprintAdapted"] = json!(adapted);
     if kept > 0 {
-        let audio = if segments.owner.is_some() {
+        let audio = if segments.enforce_lock {
             &owner_pcm
         } else {
             &clean
