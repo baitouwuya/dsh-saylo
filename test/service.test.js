@@ -5,7 +5,7 @@ import { Readable } from 'node:stream'
 import { apply } from '../lib/service.js'
 import { apply as installSettings, defaults, validateSettings } from '../lib/settings.js'
 
-function host() {
+function host(transcript = 'test') {
   const services = {}, effects = [], prompts = [], listeners = {}, agents = new Map(), emitted = []
   const entry = { options: { id: 'voice-enhance-settings', config: {} } }
   const agent = { id: 'A', ctx: {}, status: 'idle', inbox: { nextStep: [], nextTurn: [] },
@@ -23,7 +23,7 @@ function host() {
     },
     speechController: {
       catalog: () => ({ providers: [{ id: 'sensevoice-local', preparation: { phase: 'ready' } }], maxAudioBytes: 64 }),
-      transcribe: async () => ({ text: 'test' }),
+      transcribe: async () => ({ text: transcript }),
     },
     webServer: { register(route) { services.route = route; return () => { delete services.route } } },
   }
@@ -144,5 +144,101 @@ test('emergency Stop prevents a reviewed transcript from being queued after a pe
   await stopped
   assert.deepEqual(prompts, [])
   assert.equal((await request()).data.state, 'idle')
+  dispose()
+})
+
+test('voice IME settings validate both independent bindings and all mode and privacy fields', () => {
+  assert.deepEqual(validateSettings({}), {
+    ...defaults, inputMode: 'smart', pttHotkey: 'right_option', secondaryHotkey: 'option+space',
+    secondaryAction: 'agent', screenContext: true, dictationPolish: true, selectionRewrite: true,
+  })
+  for (const key of ['right_option', 'option+space', 'f5']) {
+    assert.throws(() => validateSettings({ pttHotkey: key, secondaryHotkey: key }), /must differ/)
+    assert.equal(validateSettings({ pttHotkey: 'off', secondaryHotkey: key }).secondaryHotkey, key)
+  }
+  assert.equal(validateSettings({ pttHotkey: 'off', secondaryHotkey: 'off' }).secondaryHotkey, 'off')
+  for (const patch of [{ inputMode: 'auto' }, { secondaryHotkey: 'x' }, { secondaryAction: 'smart' },
+    { screenContext: 1 }, { dictationPolish: null }, { selectionRewrite: 'false' }]) {
+    assert.throws(() => validateSettings(patch), TypeError)
+  }
+})
+
+for (const inputMode of ['smart', 'dictation', 'agent']) {
+  test(`${inputMode} routing matrix with and without a pinned session, including secondary overrides`, async () => {
+    const cases = [
+      [{ isDshFrontmost: true, isEditableText: true, selectedText: 'x' }, 'agent'],
+      [{ isEditableText: true }, 'dictation'], [{ selectedText: 'text' }, 'dictation'],
+      [{ isEditableText: false }, 'agent'],
+    ]
+    for (const pinned of [false, true]) for (const [context, smart] of cases) {
+      for (const intent of ['auto', 'agent', 'dictation']) {
+        const { services, prompts, dispose } = host()
+        const c = services.voiceEnhance, pasted = []
+        if (pinned) c.pin('A')
+        await c.configure({ inputMode })
+        const mode = intent === 'auto' ? inputMode === 'smart' ? smart : inputMode : intent
+        const submit = async () => c.submitAudioBuffer(c.beginWidgetCapture(undefined, intent), Buffer.alloc(2), 'pcm',
+          { appName: 'Notes', pid: 432, ...context }, (...args) => pasted.push(args))
+        if (!pinned && mode === 'agent') await assert.rejects(submit(), /live session/)
+        else {
+          await submit()
+          const status = await c.getStatus()
+          assert.equal(status.lastMode, mode)
+          assert.equal(status.lastTranscript, 'test')
+          assert.equal(status.lastTargetApp, mode === 'agent' ? 'DeepSeek Harness' : 'Notes')
+          assert.equal(status.state, mode === 'agent' ? 'executing' : 'pasted')
+        }
+        assert.equal(prompts.length, Number(pinned && mode === 'agent'))
+        assert.deepEqual(pasted, mode === 'dictation' ? [['test', 432]] : [])
+        dispose()
+      }
+    }
+  })
+}
+
+test('dictation publishes polish and transient pasted states; errors keep the transcript without sending to chat', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { services, emitted, prompts, dispose } = host()
+  const c = services.voiceEnhance
+  const submit = paste => c.submitAudioBuffer(c.beginWidgetCapture(undefined, 'dictation'), Buffer.alloc(2), 'pcm', { appName: 'Slack' }, paste)
+  await submit(() => {})
+  assert.deepEqual(emitted.filter(([k]) => k === 'voice-enhance/status').map(([, s]) => s.state),
+    ['dictating', 'transcribing', 'polishing', 'pasted'])
+  t.mock.timers.tick(1199); assert.equal(c.liveStatus().state, 'pasted')
+  t.mock.timers.tick(1); assert.equal(c.liveStatus().state, 'idle')
+  await assert.rejects(submit(() => { throw new Error('Paste target changed') }), /target changed/)
+  assert.equal(c.liveStatus().state, 'error')
+  assert.equal(c.liveStatus().lastTranscript, 'test')
+  assert.deepEqual(prompts, [])
+  dispose()
+})
+
+test('rewrite is sessionless and records the transformed result; Stop during polishing prevents delivery', async () => {
+  const { services, prompts, dispose } = host('翻译成中文')
+  const c = services.voiceEnhance, pasted = []
+  const context = { appName: 'Mail', pid: 24, selectedText: 'Hello, world!' }
+  services.llm = { async prepareCall(route) {
+    return { config: route, async *stream(options) {
+      const payload = JSON.parse(options.messages[0].content[0].text)
+      assert.equal(payload.selectedText, context.selectedText)
+      yield { type: 'text-delta', text: '你好，世界！' }
+    } }
+  } }
+  const start = () => c.submitAudioBuffer(c.beginWidgetCapture(), Buffer.alloc(2), 'pcm', context, text => pasted.push(text))
+  await c.configure({ inputMode: 'dictation', dictationPolish: false })
+  await start()
+  assert.deepEqual(pasted, ['你好，世界！'])
+  assert.equal((await c.getStatus()).lastMode, 'rewrite')
+  assert.equal((await c.getStatus()).lastTranscript, '你好，世界！')
+  assert.throws(() => c.setHelperState('listening'), /live session/)
+  const started = Promise.withResolvers()
+  services.llm.prepareCall = () => { started.resolve(); return new Promise(() => {}) }
+  await c.configure({ dictationPolish: true })
+  const pending = start()
+  await started.promise
+  await c.triggerStop()
+  await pending
+  assert.deepEqual(pasted, ['你好，世界！'])
+  assert.deepEqual(prompts, [])
   dispose()
 })

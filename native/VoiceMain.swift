@@ -3,8 +3,13 @@ import ApplicationServices
 import IOKit.hidsystem
 
 @main @MainActor final class VoiceMain: NSObject, NSApplicationDelegate {
-    private var monitors: [Any] = []
-    private var hotkey = "off"
+    private var keyTap: CFMachPort?
+    private var hotkey = "off", secondary = "off", secondaryAction = "agent", inputMode = "smart"
+    private var screenContext = true
+    private var intent = "auto"
+    private var context: VoiceContext?
+    private let paste = VoicePaste()
+    private var noKeys: Bool { hotkey == "off" && secondary == "off" }
     private var enabled = false
     private let capture = VoiceCapture()
     private var warmMode = "smart"
@@ -13,7 +18,7 @@ import IOKit.hidsystem
     private var source: String? {
         didSet {
             // With PTT disabled, only active work needs an Escape monitor.
-            if hotkey == "off" { monitor() }
+            if noKeys { monitor() }
         }
     }
     private var state = "idle", transcript = "", problem = ""
@@ -53,6 +58,7 @@ import IOKit.hidsystem
     func applicationWillTerminate(_ notification: Notification) {
         unmonitor()
         cooldown?.cancel()
+        paste.restore()
         capture.shutdown()
     }
 
@@ -79,14 +85,30 @@ import IOKit.hidsystem
             voiceApproval = msg["voiceApproval"] as? Bool ?? true
             if approval != nil && !voiceApproval { cancel("settings") }
             let next = enabled ? msg["pttHotkey"] as? String ?? "off" : "off"
-            if next != hotkey || !enabled {
+            let second = enabled ? msg["secondaryHotkey"] as? String ?? "off" : "off"
+            secondaryAction = msg["secondaryAction"] as? String ?? "agent"
+            inputMode = msg["inputMode"] as? String ?? "smart"
+            screenContext = msg["screenContext"] as? Bool == true
+            if next != hotkey || second != secondary || !enabled {
                 cancel("settings")
                 hotkey = next
+                secondary = second
                 monitor()
             }
             refreshWarmth()
             render(immediateHide: true)
-            send(["type": "settings_applied", "micWarmMode": warmMode])
+            send(["type": "settings_applied", "micWarmMode": warmMode, "pttHotkey": hotkey,
+                  "secondaryHotkey": secondary, "secondaryAction": secondaryAction, "inputMode": inputMode,
+                  "screenContext": screenContext])
+        case "paste_text":
+            guard let id = msg["id"] as? String, let text = msg["text"] as? String, !text.isEmpty else {
+                return send(["type": "error", "code": "protocol_error", "message": "Invalid paste command"])
+            }
+            paste.paste(text, targetPid: msg["targetPid"] as? pid_t) { [weak self] error in
+                var reply: [String: Any] = ["type": "paste_result", "id": id, "ok": error == nil]
+                reply["error"] = error
+                self?.send(reply)
+            }
         case "approval":
             let next: VoiceApproval?
             if msg["approval"] is NSNull { next = nil }
@@ -115,9 +137,9 @@ import IOKit.hidsystem
             transcript = msg["lastTranscript"] as? String ?? ""
             if isActive(prevState) && !isActive(state) { startCooldown() }
             refreshWarmth()
-            if hotkey == "off" && isActive(prevState) != isActive(state) { monitor() }
+            if noKeys && isActive(prevState) != isActive(state) { monitor() }
             let silentFinish = prevState == "transcribing" && state == "idle" && problem.isEmpty && transcript == prevTranscript
-            render(immediateHide: silentFinish)
+            render(immediateHide: silentFinish || prevState == "pasted")
         case "stop": cancel("host", notify: false)
         case "hide": cancel("hidden"); hideTimer?.invalidate(); hideTimer = nil; wasActive = false; if NSScreen.main != nil { panel.show(false) }
         case "show": if enabled, NSScreen.main != nil { hideTimer?.invalidate(); hideTimer = nil; panel.show(true) }
@@ -127,14 +149,17 @@ import IOKit.hidsystem
     }
 
     private func isActive(_ s: String) -> Bool {
-        ["listening", "transcribing", "executing", "steering"].contains(s)
+        ["listening", "dictating", "transcribing", "polishing", "executing", "steering"].contains(s)
     }
 
     private func render(immediateHide: Bool = false) {
         guard NSScreen.main != nil else { return }
         let key = ["right_option": "右 ⌥", "option+space": "⌥ Space", "f5": "F5"][hotkey] ?? "光球"
         let hint = !problem.isEmpty ? problem : transcript.isEmpty ? "按住 \(key) 说话" : transcript
-        let effective = source == nil ? state : "listening"
+        let live = context?.value
+        let dictating = context != nil && (intent == "dictation" || (intent == "auto" && live?.isDshFrontmost == false &&
+            (live?.isEditableText == true || live?.selectedText.isEmpty == false)))
+        let effective = source == nil ? state : dictating ? "dictating" : "listening"
         panel.approval(approval, hint: feedback ?? (voiceApproval ? "点击按钮，或按住 " + key + " 说「允许 / 拒绝」" : "请选择授权范围")) { [weak self] id, option in
             guard self?.approval?.id == id else { return }
             self?.send(["type": "approval_action", "requestId": id, "optionId": option])
@@ -149,6 +174,12 @@ import IOKit.hidsystem
         }
         if approval != nil || feedback != nil || isActive(effective) {
             wasActive = true
+            panel.show(true)
+            return
+        }
+        if effective == "pasted" {
+            // The coordinator clears this transient state after 1.2 seconds.
+            wasActive = false
             panel.show(true)
             return
         }
@@ -192,13 +223,17 @@ import IOKit.hidsystem
     }
 
     private func begin(_ from: String) {
-        guard enabled, NSScreen.main != nil, source == nil, !["listening", "transcribing"].contains(state) else { return }
+        guard enabled, NSScreen.main != nil, source == nil, !["listening", "dictating", "transcribing", "polishing"].contains(state) else { return }
         if approval != nil && !voiceApproval { return }
         source = from
+        intent = from == secondary ? secondaryAction : inputMode == "smart" ? "auto" : inputMode
+        if approval == nil {
+            context = VoiceContext(screenContext: screenContext) { [weak self] in self?.render() }
+        }
         problem = ""
         // Render the floating capsule immediately before IPC/CoreAudio work so wake-up feels instant.
         render()
-        var event = ["type": "ptt_start", "source": from]
+        var event = ["type": "ptt_start", "source": from, "intent": intent]
         event["requestId"] = approval?.id
         send(event)
         capture.begin(preRoll: approval == nil)
@@ -211,10 +246,14 @@ import IOKit.hidsystem
         capture.release { [weak self] data in
             guard let self else { return }
             source = nil
+            let snapshot = context?.value.message
+            context = nil
             if let data {
                 state = "transcribing"
-                send(["type": "ptt_audio", "pcmBase64": data.base64EncodedString(),
-                      "durationMs": data.count / 32, "sampleRate": 16000])
+                var event: [String: Any] = ["type": "ptt_audio", "pcmBase64": data.base64EncodedString(),
+                                            "durationMs": data.count / 32, "sampleRate": 16000]
+                event["context"] = snapshot
+                send(event)
             } else {
                 state = "idle"
                 send(["type": "ptt_cancel", "reason": "too_short"])
@@ -227,6 +266,7 @@ import IOKit.hidsystem
     private func cancel(_ reason: String, notify: Bool = true) {
         guard source != nil else { return }
         capture.cancel()
+        context = nil
         source = nil
         state = "idle"
         startCooldown()
@@ -248,47 +288,69 @@ import IOKit.hidsystem
     }
 
     private func unmonitor() {
-        monitors.forEach(NSEvent.removeMonitor)
-        monitors.removeAll()
+        if let keyTap { CFMachPortInvalidate(keyTap) }
+        keyTap = nil
     }
 
     private func monitor() {
         unmonitor()
-        guard enabled, hotkey != "off" || source == "button" || isActive(state) else { return }
-        let mask: NSEvent.EventTypeMask = [.flagsChanged, .keyDown, .keyUp]
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] in self?.key($0) }) {
-            monitors.append(global)
+        guard enabled, !noKeys || source == "button" || isActive(state) else { return }
+        // A passive NSEvent monitor lets Option-Space replace the selection with
+        // a non-breaking space before AX can read it. Consume configured chords
+        // when Accessibility allows, retaining listen-only PTT for Input Monitoring.
+        let trusted = AXIsProcessTrusted()
+        guard trusted || CGPreflightListenEventAccess() else { return }
+        let mask: CGEventMask = (1 << CGEventType.flagsChanged.rawValue) | (1 << CGEventType.keyDown.rawValue)
+            | (1 << CGEventType.keyUp.rawValue)
+        keyTap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
+            options: trusted ? .defaultTap : .listenOnly, eventsOfInterest: mask, callback: { _, type, event, data in
+                let owner = Unmanaged<VoiceMain>.fromOpaque(data!).takeUnretainedValue()
+                return MainActor.assumeIsolated {
+                    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                        if let tap = owner.keyTap { CGEvent.tapEnable(tap: tap, enable: true) }
+                    } else if event.getIntegerValueField(.eventSourceUnixProcessID) == 0,
+                              let key = NSEvent(cgEvent: event), owner.key(key) { return nil }
+                    return Unmanaged.passUnretained(event)
+                }
+            }, userInfo: Unmanaged.passUnretained(self).toOpaque())
+        if let keyTap {
+            CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, keyTap, 0), .commonModes)
         }
-        if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] event in
-            self?.key(event)
-            return event
-        }) { monitors.append(local) }
     }
 
-    private func key(_ event: NSEvent) {
-        guard event.cgEvent?.getIntegerValueField(.eventSourceUnixProcessID) == 0 else { return }
+    private func key(_ event: NSEvent) -> Bool {
         let code = event.keyCode, flags = event.modifierFlags
         if event.type == .keyDown && code == 53 && !event.isARepeat {
             if source != nil { cancel("escape") }
             else if isActive(state) { stop() }
-            return
+            return false
         }
-        guard hotkey != "off", source != "button" else { return }
+        guard !noKeys, source != "button" else { return false }
         let mods = flags.intersection([.command, .control, .shift, .option])
-        if hotkey == "right_option" {
-            if event.type == .flagsChanged && code == 61 {
-                if flags.rawValue & UInt(NX_DEVICERALTKEYMASK) == 0 { release("hotkey") }
-                else if mods == .option { begin("hotkey") }
-            } else if event.type != .keyUp { cancel("shortcut") }
-            return
+        if event.type == .keyUp {
+            if code == 49 { release("option+space") }
+            if code == 96 { release("f5") }
+            return false
         }
-        let trigger: UInt16 = hotkey == "f5" ? 96 : 49
-        if event.type == .keyUp && code == trigger { return release("hotkey") }
-        if event.type == .flagsChanged && hotkey == "option+space" && !flags.contains(.option) {
-            return release("hotkey")
+        if event.type == .flagsChanged {
+            if source == "option+space" {
+                if !flags.contains(.option) { release("option+space") }
+                return false
+            }
+            if code == 61 && flags.rawValue & UInt(NX_DEVICERALTKEYMASK) == 0 { release("right_option"); return false }
+            if code == 61 && mods == .option && [hotkey, secondary].contains("right_option") { begin("right_option") }
+            else if source == "right_option" { cancel("shortcut") }
+            return false
         }
-        guard event.type == .keyDown, !event.isARepeat else { return }
-        if code == trigger && mods == (hotkey == "f5" ? [] : .option) { begin("hotkey") }
-        else { cancel("shortcut") }
+        let key = code == 49 && mods == .option ? "option+space" : code == 96 && mods.isEmpty ? "f5" : nil
+        if let key, [hotkey, secondary].contains(key) {
+            if event.isARepeat { return true }
+            // Right Option may be the first part of the other configured chord.
+            if source == "right_option" && key == "option+space" { cancel("shortcut") }
+            begin(key)
+            return true
+        }
+        if !event.isARepeat { cancel("shortcut") }
+        return false
     }
 }

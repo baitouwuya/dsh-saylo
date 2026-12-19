@@ -141,3 +141,18 @@ test('releasing while permission is pending and unmounting a hold discard late i
   assert.equal(f.stopped(), 2); assert.equal(f.calls.filter(c => c.action === 'discard').length, 2)
   assert.equal(f.calls.some(c => c.action === 'audio'), false)
 })
+
+test('all settings have bilingual controls and mode badges identify the last destination', async () => {
+  const f = desktop(); f.render(); await tick()
+  for (const [state, lastMode, label] of [['dictating', 'dictation', '语音输入法'], ['polishing', 'rewrite', '选中改写'], ['pasted', 'agent', 'DSH 对话']]) {
+    Object.assign(f.status, { state, lastMode, lastTargetApp: 'Mail', lastTranscript: 'hello' })
+    assert.match(f.render().text, new RegExp(`${label}.*Mail.*hello`))
+  }
+  f.english()
+  const view = f.render()
+  const controls = view.all.filter(x => x.props.name)
+  assert.deepEqual(controls.map(c => c.props.name).sort(), Object.keys(defaults).sort())
+  assert.match(view.text, /Primary input mode.*Secondary hotkey.*Secondary action.*Screen context.*Polish dictation.*Rewrite selection/)
+  assert.match(view.text, /DSH chat.*Mail.*hello/)
+  f.dispose()
+})

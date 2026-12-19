@@ -131,7 +131,7 @@ test('createVoice routes qwen3-asr-local and custom-openai-stt with live context
   const dispatched = [], calls = []
   const agent = { id: 's1', status: 'idle' }
   const ctx = {
-    on() {},
+    on() {}, get() {},
     speechController: {
       catalog: () => ({
         providers: [{ id: 'sensevoice-local', preparation: { phase: 'ready' } }],
@@ -174,4 +174,14 @@ test('createVoice routes qwen3-asr-local and custom-openai-stt with live context
   await voice.submitAudioBuffer(id2, Buffer.alloc(6400), 'pcm')
   assert.equal(calls[1].id, CUSTOM_PROVIDER_ID)
   assert.equal(dispatched[1], '打开 Markdown 预览')
+
+  const live = { appName: 'Mail', windowTitle: 'Draft', surroundingText: 'WidgetBridge', selectedText: 'documentId', screenLines: ['ScreenKit'] }
+  for (currentProvider of [QWEN_PROVIDER_ID, CUSTOM_PROVIDER_ID]) {
+    await voice.submitAudioBuffer(voice.begin(undefined, 'agent'), Buffer.alloc(6400), 'pcm', live)
+    assert.match(calls.at(-1).context, /Apps: Mail, Zed; Window: Draft; UI: documentId, WidgetBridge, ScreenKit/)
+    const pasted = []
+    await voice.submitAudioBuffer(voice.begin(), Buffer.alloc(6400), 'pcm', live, text => pasted.push(text))
+    assert.equal(pasted.length, 1)
+    assert.equal(calls.at(-1).context, 'Apps: Mail; Window: Draft; UI: documentId, WidgetBridge, ScreenKit')
+  }
 })

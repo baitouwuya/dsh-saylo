@@ -28,8 +28,8 @@ private final class VoiceOrb: PressTarget {
         let time = CACurrentMediaTime()
         let colors: (NSColor, NSColor, Double)
         switch state {
-        case "listening": colors = (.systemMint, .cyan, 7)
-        case "transcribing": colors = (.systemPurple, .systemOrange, 4)
+        case "listening", "dictating": colors = (.systemMint, .cyan, 7)
+        case "transcribing", "polishing": colors = (.systemPurple, .systemOrange, 4)
         case "executing": colors = (.systemBlue, .cyan, 5)
         case "steering": colors = (.systemPurple, .systemPink, 5)
         case "error": colors = (.systemPink, .systemOrange, 1)
@@ -37,7 +37,7 @@ private final class VoiceOrb: PressTarget {
         }
         let (a, b, speed) = colors, pulse = 0.5 + 0.5 * sin(time * speed)
         let center = NSPoint(x: bounds.midX, y: bounds.midY)
-        let radius = 17 + pulse * 1.2 + (state == "listening" ? amplitude * 2 : 0)
+        let radius = 17 + pulse * 1.2 + (["listening", "dictating"].contains(state) ? amplitude * 2 : 0)
         let ring = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
         NSGradient(starting: b.withAlphaComponent(0.55 + pulse * 0.3), ending: .clear)?
             .draw(fromCenter: center, radius: 11, toCenter: center, radius: 27, options: [])
@@ -50,7 +50,7 @@ private final class VoiceOrb: PressTarget {
         core.fill()
         for i in 0..<7 {
             let phase = sin(time * speed - Double(i) * 0.8)
-            let energy = state == "listening" ? history[i] : 0.25 + phase * 0.18
+            let energy = ["listening", "dictating"].contains(state) ? history[i] : 0.25 + phase * 0.18
             let h = 3 + (19 - CGFloat(abs(i - 3)) * 4) * energy
             NSColor.white.withAlphaComponent(0.8 + phase * 0.2).setFill()
             NSBezierPath(roundedRect: NSRect(x: center.x + CGFloat(i - 3) * 3.5 - 1, y: center.y - h/2,
@@ -174,9 +174,10 @@ private final class CapsuleLabel: NSTextField {
 
     func update(state: String, hint: String) {
         orb.state = state
-        if state != "listening" { meter(0) }
-        stop.isHidden = state == "idle" || state == "error"
+        if !["listening", "dictating"].contains(state) { meter(0) }
+        stop.isHidden = ["idle", "pasted", "error"].contains(state)
         titleLine.stringValue = ["idle": "就绪 · Ready", "listening": "聆听中 · Listening", "transcribing": "转写中 · Decoding",
+                                 "dictating": "语音输入 · Dictating", "polishing": "智能润色 · Polishing", "pasted": "已上屏 · Pasted",
                                  "executing": "执行中 · Running", "steering": "纠偏中 · Steering", "error": "出错 · Error"][state] ?? state
         hintLine.stringValue = hint
         hintLine.frame.size.width = stop.isHidden ? 168 : 136

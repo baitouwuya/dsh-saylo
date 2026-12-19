@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url'
 
 test('native widget handshakes and applies every warm mode without requesting microphone access', { skip: process.platform !== 'darwin' }, () => {
   const modes = ['always', 'smart', 'off']
-  const commands = [...modes.map(micWarmMode => ({ type: 'settings', enabled: micWarmMode === 'off', floatingWidget: true, pttHotkey: 'off', micWarmMode })), { type: 'approval', approval: {
+  const options = { inputMode: 'smart', pttHotkey: 'right_option', secondaryHotkey: 'option+space', secondaryAction: 'dictation', screenContext: true }
+  const commands = [...modes.map(micWarmMode => ({ type: 'settings', enabled: micWarmMode === 'off', floatingWidget: true, ...options, micWarmMode })), { type: 'approval', approval: {
     id: 'test', title: 'Test · no permission requested', detail: 'NDJSON fixture', options: [{ id: 'deny', label: '拒绝', role: 'deny' }],
   } }, { type: 'approval_feedback', requestId: 'test', message: 'Test' }, { type: 'approval', approval: null }, { type: 'quit' }]
   const path = fileURLToPath(new URL('../bin/dsh-voice-widget-macos', import.meta.url))
@@ -13,7 +14,8 @@ test('native widget handshakes and applies every warm mode without requesting mi
   assert.equal(result.status, 0, result.error?.message ?? result.stderr)
   const [ready, ...acks] = result.stdout.trim().split('\n').map(line => JSON.parse(line))
   assert.equal(ready.type, 'ready')
-  assert.deepEqual(acks, modes.map(micWarmMode => ({ type: 'settings_applied', micWarmMode })))
+  assert.deepEqual(acks, modes.map(micWarmMode => ({ type: 'settings_applied', ...options, micWarmMode,
+    ...micWarmMode !== 'off' && { pttHotkey: 'off', secondaryHotkey: 'off' } })))
 })
 
 test('native PCM pre-roll, release tail and approval isolation without opening the microphone', { skip: process.platform !== 'darwin' }, async t => {

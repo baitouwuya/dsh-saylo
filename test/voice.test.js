@@ -211,3 +211,33 @@ test('ordinary dictation never steers or approves across a permission appearing 
   assert.equal(f.sent.length, 0)
   assert.equal(f.v.snapshot().awaitingSend, false)
 })
+
+test('visible approvals override every input mode and hotkey intent, never paste or invoke the dictation LLM', async () => {
+  for (const inputMode of ['smart', 'dictation', 'agent']) for (const intent of ['auto', 'dictation', 'agent']) {
+    const spoken = []
+    const f = fixture({ snapshot: () => ({ id: 'card', revision: 1 }), speak: (_, text) => spoken.push(text) })
+    Object.assign(f.settings, { inputMode, voiceApproval: true, dictationPolish: true })
+    f.sessions.current = () => undefined
+    f.result.resolve({ text: '允许' })
+    await f.v.submitAudioBuffer(f.v.begin('card', intent), [0, 0], 'pcm', { isEditableText: true }, assert.fail)
+    assert.deepEqual(spoken, ['允许'])
+    assert.equal(f.v.liveStatus().lastMode, 'approval')
+    assert.deepEqual(f.sent, [])
+  }
+})
+
+test('an intervening approval cancels a smart paste, and a late pin cannot acquire a sessionless hold', async () => {
+  let revision = 0
+  const f = fixture({ snapshot: () => ({ revision }) })
+  f.settings.inputMode = 'smart'
+  f.sessions.current = () => undefined
+  const start = () => f.v.begin(undefined, 'auto')
+  const job = f.v.submitAudioBuffer(start(), [0, 0], 'pcm', { isEditableText: true }, assert.fail)
+  revision++
+  f.result.resolve({ text: 'allow' })
+  await job
+  const id = start()
+  f.sessions.current = () => f.agent
+  await assert.rejects(f.v.submitAudioBuffer(id, [0, 0], 'pcm', {}), /changed/)
+  assert.deepEqual(f.sent, [])
+})

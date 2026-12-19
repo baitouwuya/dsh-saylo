@@ -1,6 +1,6 @@
 # Voice Enhance · 语音强化
 
-`@local/dsh-voice-enhance` adds push-to-talk, a floating macOS control panel and live approval cards to **DeepSeek Harness 0.3.0-rc.3+**. It follows the live session you select, whether you are coding, chatting, controlling the desktop or using a custom preset. It does not create sessions or require a Computer Use plugin.
+`@local/dsh-voice-enhance` adds a system-wide macOS voice input method, a push-to-talk co-pilot and live approval cards to **DeepSeek Harness 0.3.0-rc.3+**. It follows the live session you select, whether you are coding, chatting, controlling the desktop or using a custom preset. It does not create sessions or require a Computer Use plugin.
 
 ## Install
 
@@ -33,12 +33,18 @@ Run `pnpm install` in the profile directory to resolve the link, then restart DS
 
 **Upgrading from the combined CUA plugin?** Update both checkouts together. Move the voice settings from `cua-copilot-settings` to `voice-enhance-settings`, retaining `enabled` separately in each. Leave the CUA effort and context thresholds in the CUA row. Set up `.venv-asr` under this checkout if you use MLX. Do not enable the old combined widget alongside this bundle.
 
-## Dictate into a session
+## Voice input and DSH co-pilot
 
-1. Open a live conversation. Its selection stays pinned when you visit **语音强化 / Voice Enhance** or switch to another application. The session link in the sidebar and the widget's **会话 · Session** button reopen it.
-2. Hold **Right Option** and speak, then release. Alternatively, hold the floating orb or the sidebar's **Hold to talk** button (Space when focused). The native widget appears during capture and active work; it does not take keyboard focus.
-3. By default the transcript goes to the pinned session as `queue` when idle or `steer` when running. Turn off **Auto-send on release** to review the last transcript and click **Send**. A switched, disposed, replaced or Memory Guard-paused target cannot receive that recording.
-4. **Stop now** cancels capture, pending transcription and the active turn. Escape cancels a hold, or stops active work when the widget is monitoring it.
+- **Right Option** (hold to talk, release to finish): in Smart mode, dictate into the focused editable field or replace selected text outside DSH. **No session is required** for dictation. Inside DSH, or on a non-editable screen without a selection, the same key targets the pinned conversation. For apps that don’t expose an editable Accessibility element, choose explicit Dictation mode.
+- **Option–Space** always targets DSH by default. Change either key or the secondary action under **语音强化 / Voice Enhance**. Active keys must differ. A displayed approval takes priority over both keys.
+- **Dictation** removes fillers, resolves corrections like “三点，不对四点”, and adjusts punctuation for chat, code or documents. Select text and say “翻译成英文” or “make it shorter” to rewrite it. Ordinary speech replaces the selection. Keep the target app focused until **已上屏 · Pasted**. The helper posts ⌘V and restores the clipboard after 220 ms unless you copied something else. A paste error leaves the transcript in the sidebar, not in chat.
+- **DSH chat** requires a live conversation. Opening one pins it across app switches. The sidebar recorder always targets that session. Speech queues a prompt or steers a running turn; turn off **Auto-send on release** to review first. Escape cancels a hold; **Stop now** cancels capture, transcription and the active turn.
+
+## Screen context and privacy
+
+Grant **Accessibility** for focused text and paste. During a native hold the helper reads the front app/window, up to 400 characters around the cursor and 1,500 selected characters. With **Screen Recording** already granted, `screenContext` also extracts up to 24 short lines from one in-memory window image outside DSH. No permission prompt or wait for OCR is added. Secure fields exclude selection, surrounding text and OCR. Approval holds skip context entirely.
+
+App/window names, OCR and identifier terms can reach Qwen3-ASR or your custom STT endpoint. `dictationPolish` and `selectionRewrite` use DeepSeek Flash with the transcript and relevant context (including selected text for rewrites), even with local STT. If the model is unavailable or times out (2.4 s / 4 s), the raw speech replaces the selection or is inserted as dictated. Disable both switches and `voiceCorrection` and use local STT for local-only processing. Turning off `screenContext` disables window OCR, not Accessibility text capture.
 
 ## Approvals
 
@@ -61,7 +67,7 @@ The widget uses the same DSH Gateway `$events` / `$events/result` request as the
   Select the model in the sidebar. The first use may download weights. The worker starts in its own `native/` directory, outside the session working directory for Memory Guard accounting, and unloads weights after ten idle minutes. The decoder's `context` can include the session title, recent messages, app, window and OCR terms.
 - **`custom-openai-stt`** posts multipart WAV to the full `customSttUrl` (for example `http://127.0.0.1:8000/v1/audio/transcriptions`) with the configured model and optional bearer key. App, window and OCR terms can be sent as `prompt`, not recent chat excerpts. Only use a trusted endpoint. Keep API keys in the local profile, never a published patch.
 - Both additional providers register with DSH's global `speechToText` registry. The DSH chat microphone has its own provider selection.
-- **`voiceCorrection`** uses a DSH LLM for a short correction pass on ordinary dictation. It may send the transcript and session context to the configured model provider even if recognition is local. Disable correction and choose a local recognizer to avoid cloud processing by these features.
+- **`voiceCorrection`** uses a DSH LLM for a short correction pass on DSH chat input. It may send the transcript and session context to the configured model provider even if recognition is local. Disable correction and choose a local recognizer to avoid cloud processing by these features.
 
 The native binary `bin/dsh-voice-widget-macos` uses VoiceProcessingIO echo cancellation, channel-zero isolation and minimum ducking. The capsule renders before background audio startup. A warm microphone buffers 400 ms in memory; release keeps a 160 ms tail. Approval holds exclude pre-roll. `smart` keeps the mic warm during active work and for 30 seconds after a hold, `always` keeps it warm, and `off` starts it on demand. A warm microphone can light the macOS microphone indicator.
 
@@ -75,7 +81,13 @@ Save in the sidebar or override these defaults in the profile's `cordis.patch.ym
   config:
     enabled: true
     floatingWidget: true
+    inputMode: smart         # smart | dictation | agent
     pttHotkey: right_option  # right_option | option+space | f5 | off
+    secondaryHotkey: option+space
+    secondaryAction: agent   # agent | dictation
+    screenContext: true
+    dictationPolish: true
+    selectionRewrite: true
     micWarmMode: smart       # smart | always | off
     autoSendVoice: true
     voiceApproval: true

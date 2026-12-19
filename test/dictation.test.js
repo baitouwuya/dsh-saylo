@@ -1,0 +1,104 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { appCategory, dictate, privateContext, recognitionContext } from '../lib/dictation.js'
+import { buildContextPrompt, CUSTOM_PROVIDER_ID, QWEN_PROVIDER_ID } from '../lib/stt-providers.js'
+import { defaults } from '../lib/settings.js'
+
+function model(output) {
+  const calls = []
+  const llm = {
+    async prepareCall(route, signal, tune) {
+      const config = tune({}, { reasoning: { efforts: [{ id: 'low' }, { id: 'off' }] } })
+      return { config, async *stream(options) {
+        calls.push({ route, signal, ...options, payload: JSON.parse(options.messages[0].content[0].text) })
+        yield { type: 'text-delta', text: output }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      } }
+    },
+  }
+  return { calls, get: name => name === 'llm' && llm }
+}
+
+const run = (ctx, spoken, live = {}, settings = defaults) =>
+  dictate(ctx, spoken, privateContext(live, settings.screenContext), settings, new AbortController().signal)
+
+test('app-aware polish uses Flash with reasoning off, includes live context and resolves self-corrections', async () => {
+  for (const [category, pattern, apps] of [
+    ['im', /即时聊天/, ['WeChat', '飞书', 'Lark', 'Slack', 'Discord', 'Telegram', 'QQ', 'Messages']],
+    ['code', /标识符/, ['Zed', 'VS Code', 'Cursor', 'Xcode', 'Terminal', 'iTerm2', 'Ghostty', 'Warp']],
+    ['docs', /完整标点/, ['Notes', 'Notion', 'Obsidian', 'Mail', 'Pages', 'Word', 'Chrome', 'Safari', 'Firefox']],
+    ['general', /简洁自然/, ['Finder']],
+  ]) {
+    for (const appName of apps) assert.equal(appCategory({ appName }), category)
+    const ctx = model('“明天四点”')
+    const context = { appName: apps[0], windowTitle: '会面', screenLines: ['日程'], surroundingText: '杭州' }
+    const spoken = '嗯那个明天三点，不对四点'
+    assert.deepEqual(await run(ctx, spoken, context), { text: '明天四点', mode: 'dictation' })
+    const [call] = ctx.calls
+    assert.equal(call.route.reasoningEffort, 'off')
+    assert.equal(call.reasoningEffort, 'off')
+    assert.equal(call.route.model, 'deepseek-flash')
+    assert.deepEqual(call.payload, { spoken, ...context })
+    assert.match(call.system, pattern)
+    assert.match(call.system, /不回答问题.*不添加说明/)
+    assert.match(call.system, /填充词.*自我更正.*同音/)
+  }
+})
+
+test('rewrite instructions replace only selected content; plain speech replaces it as dictation', async () => {
+  for (const spoken of ['翻译成英文', '改委婉一点', '精简', '润色', '修语法', '改成列表', '加注释', 'translate to English', 'make it shorter']) {
+    const ctx = model('First\nSecond')
+    const live = { appName: 'Mail', windowTitle: 'Draft', selectedText: '第一，第二', screenLines: [] }
+    const result = await run(ctx, spoken, live, { ...defaults, dictationPolish: false })
+    assert.deepEqual(result, { text: 'First\nSecond', mode: 'rewrite' })
+    assert.deepEqual(ctx.calls[0].payload, { spoken, ...live })
+  }
+  const ctx = model('明天见')
+  const live = { selectedText: 'old' }
+  assert.deepEqual(await run(ctx, '嗯，明天见', live), { text: '明天见', mode: 'dictation' })
+  assert.equal('selectedText' in ctx.calls[0].payload, false)
+  assert.equal((await run(ctx, '精简', live, { ...defaults, selectionRewrite: false })).mode, 'dictation')
+  assert.equal((await run(ctx, 'test', live, { ...defaults, dictationPolish: false })).text, 'test')
+  assert.equal(ctx.calls.length, 2)
+})
+
+test('rejects added commentary, preambles, empty or disproportionate replies', async () => {
+  for (const output of ['', '好的，这是翻译结果：Hello', 'Here is the result: Hello', 'Sure, okay', 'x'.repeat(90)]) {
+    assert.equal((await run(model(output), '你好')).text, '你好')
+    assert.equal((await run(model(output), '翻译成英文', { selectedText: '你好' })).text, '翻译成英文')
+  }
+})
+
+test('raw fallback includes missing/offline LLM and exact deadlines even when prepareCall ignores abort', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const llm of [undefined, { prepareCall() { throw new Error('offline') } }]) {
+    assert.equal((await run({ get: () => llm }, 'raw')).text, 'raw')
+  }
+  for (const [spoken, deadline] of [['明天见', 2400], ['翻译成英文', 4000]]) {
+    let signal
+    const result = run({ get: () => ({ prepareCall(route, s) { signal = s; return new Promise(() => {}) } }) }, spoken, { selectedText: '旧' })
+    t.mock.timers.tick(deadline - 1); assert.equal(signal.aborted, false)
+    t.mock.timers.tick(1); assert.equal(signal.aborted, true)
+    assert.equal((await result).text, spoken)
+  }
+})
+
+test('AX secure fields strip selection, neighboring text and OCR before both STT and polishing', async () => {
+  const live = { appName: 'Zed', windowTitle: 'Demo', selectedText: 'secretOne', surroundingText: 'secretTwo', screenLines: ['secretThree'] }
+  for (const secure of [{ focusedRole: 'AXSecureTextField' }, { focusedSubrole: 'AXSecureTextField' }, { isSecureField: true }]) {
+    const ctx = model('润色')
+    const context = privateContext({ ...live, ...secure })
+    assert.doesNotMatch(JSON.stringify(context), /secret/)
+    assert.doesNotMatch(buildContextPrompt(recognitionContext(context), QWEN_PROVIDER_ID), /secret/)
+    assert.equal((await run(ctx, '润色', context)).mode, 'dictation')
+    assert.doesNotMatch(JSON.stringify(ctx.calls), /secret/)
+  }
+  for (const provider of [QWEN_PROVIDER_ID, CUSTOM_PROVIDER_ID]) {
+    const session = { recentUser: ['session-only'] }
+    const prompt = buildContextPrompt(recognitionContext(privateContext(live), session), provider)
+    for (const word of ['Zed', 'Demo', 'secretOne', 'secretTwo', 'secretThree']) assert.ok(prompt.includes(word))
+    assert.equal(prompt.includes('session-only'), provider === QWEN_PROVIDER_ID)
+  }
+  assert.deepEqual(privateContext(live, false).screenLines, [])
+  assert.deepEqual(privateContext({ ...live, isDshFrontmost: true }).screenLines, [])
+})

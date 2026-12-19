@@ -63,12 +63,14 @@ function fixture(t, { stubborn, overrides, ...options } = {}) {
 test('native NDJSON handles split/coalesced frames, submits PCM once and forwards status, settings and focus', async t => {
   const { ctx, children: [p], calls } = fixture(t)
   await until(() => p.messages.length === 3)
-  assert.deepEqual(p.messages, [{ type: 'settings', enabled: true, floatingWidget: true, pttHotkey: 'right_option', micWarmMode: 'smart', voiceApproval: true },
+  assert.deepEqual(p.messages, [{ type: 'settings', enabled: true, floatingWidget: true, inputMode: 'smart', pttHotkey: 'right_option',
+    secondaryHotkey: 'option+space', secondaryAction: 'agent', screenContext: true, micWarmMode: 'smart', voiceApproval: true },
     { type: 'status', state: 'idle' }, { type: 'approval', approval: null }])
   p.send(start.slice(0, 7))
   p.send(start.slice(7) + audio + audio + frame('focus_session'))
   await until(() => calls.length >= 3)
-  assert.deepEqual(calls, [['listening', undefined, undefined], ['submit', 1, Buffer.from([1, 2, 3, 4]), 'pcm'], ['focus']])
+  assert.equal(typeof calls[1][5], 'function')
+  assert.deepEqual(calls.map(c => c.slice(0, 4)), [['listening', undefined, undefined], ['submit', 1, Buffer.from([1, 2, 3, 4]), 'pcm'], ['focus']])
   ctx.emit('voice-enhance/status', { state: 'steering', lastTranscript: '改为\n暂停' })
   ctx.emit('voice-enhance/settings', { ...defaults, pttHotkey: 'off', micWarmMode: 'always' })
   await until(() => p.messages.length === 6)
@@ -188,4 +190,42 @@ test('helper replays current card, forwards bound physical decisions, feedback a
   ctx.emit('voice-enhance/settings', { ...defaults, voiceApproval: false })
   await until(() => p.messages.at(-1)?.voiceApproval === false)
   assert.deepEqual(p.messages.slice(-3, -1), [{ type: 'approval', approval: null }, { type: 'approval_feedback', message: '已语音拒绝' }])
+})
+
+test('native context and intent reach the coordinator; paste waits for its own result, reports failures and cancels on exit', async t => {
+  const context = { appName: 'Mail', pid: 88, selectedText: 'abc' }
+  const attempts = [], completed = []
+  const { children: [p], ctx, warnings } = fixture(t, { overrides: {
+    beginWidgetCapture(request, intent) { attempts.push(intent); return `hold-${attempts.length}` },
+    async submitAudioBuffer(id, pcm, format, live, paste) {
+      assert.deepEqual(live, context)
+      await paste('new\ntext', live.pid)
+      completed.push(id)
+    },
+  } })
+  const hold = frame('ptt_start', { intent: 'dictation' }) + frame('ptt_audio', { sampleRate: 16000, pcmBase64: 'AQI=', context })
+  await until(() => p.messages.length === 3)
+  ctx.emit('voice-enhance/settings', { ...defaults, secondaryHotkey: 'f5', secondaryAction: 'dictation', screenContext: false })
+  p.send(hold)
+  await until(() => p.messages.at(-1)?.type === 'paste_text')
+  assert.equal(p.messages[3].secondaryHotkey, 'f5')
+  assert.equal(p.messages[3].secondaryAction, 'dictation')
+  assert.equal(p.messages[3].screenContext, false)
+  assert.deepEqual(p.messages.at(-1), { type: 'paste_text', id: 'hold-1', text: 'new\ntext', targetPid: 88 })
+  p.send(frame('paste_result', { id: 'ignored', ok: true }) + frame('focus_session'))
+  await until(() => p.messages.at(-1)?.type === 'status')
+  assert.deepEqual(completed, [])
+  p.send(frame('paste_result', { id: 'hold-1', ok: true }))
+  await until(() => completed.length === 1)
+  p.send(hold)
+  await until(() => p.messages.at(-1)?.id === 'hold-2')
+  p.send(frame('paste_result', { id: 'hold-2', ok: false, error: 'Accessibility denied' }))
+  await until(() => p.messages.at(-1)?.state === 'error')
+  assert.match(warnings[0], /Accessibility denied/)
+  p.send(hold)
+  await until(() => p.messages.at(-1)?.id === 'hold-3')
+  ctx.emit('voice-enhance/settings', { ...defaults, enabled: false })
+  await p.done
+  assert.deepEqual(attempts, Array(3).fill('dictation'))
+  assert.deepEqual(completed, ['hold-1'])
 })

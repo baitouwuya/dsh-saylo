@@ -1,0 +1,152 @@
+import AppKit
+import ApplicationServices
+import ScreenCaptureKit
+import Vision
+
+// A fresh instance belongs to one hold. Release takes the most recent snapshot;
+// it never waits on another process's AX server or a Vision request.
+@MainActor final class VoiceContext {
+    private var task: Task<Void, Never>?
+    private(set) var value = WindowContext()
+
+    init(screenContext: Bool, update: @escaping @MainActor () -> Void) {
+        task = Task.detached(priority: .userInitiated) { [weak self] in
+            guard var context = WindowContext.frontmost() else { return }
+            await self?.store(context)
+            guard !Task.isCancelled else { return }
+            let canReadScreen = context.readFocus()
+            guard !Task.isCancelled else { return }
+            await self?.store(context, update: update)
+            if context.windowTitle.isEmpty {
+                context.readTitle()
+                await self?.store(context)
+            }
+            guard canReadScreen, screenContext, !context.isSecureField, !context.isDshFrontmost,
+                  let id = context.windowId, CGPreflightScreenCaptureAccess(), !Task.isCancelled else { return }
+            context.screenLines = await recognizeWindow(id, pid: context.pid)
+            await self?.store(context)
+        }
+    }
+
+    private func store(_ context: WindowContext, update: (@MainActor () -> Void)? = nil) {
+        guard !Task.isCancelled else { return }
+        value = context
+        update?()
+    }
+
+    deinit { task?.cancel() }
+}
+
+struct WindowContext {
+    var appName = "", bundleId = "", windowTitle = ""
+    var pid: pid_t = 0
+    var windowId: CGWindowID?
+    var isDshFrontmost = false
+    var focusedRole = "", focusedSubrole = ""
+    var isSecureField = false, isEditableText = false
+    var selectedText = "", surroundingText = "", screenLines: [String] = []
+
+    var message: [String: Any] {
+        var result: [String: Any] = ["appName": appName, "bundleId": bundleId, "pid": pid,
+            "windowTitle": windowTitle, "isDshFrontmost": isDshFrontmost,
+            "focusedRole": focusedRole, "focusedSubrole": focusedSubrole,
+            "isSecureField": isSecureField, "isEditableText": isEditableText,
+            "selectedText": selectedText, "surroundingText": surroundingText, "screenLines": screenLines]
+        result["windowId"] = windowId
+        return result
+    }
+
+    static func frontmost() -> Self? {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
+        let name = app.localizedName ?? "", bundle = app.bundleIdentifier ?? "", pid = app.processIdentifier
+        let dsh = pid == getppid() || bundle == "com.deepseek.dsh" || bundle == "com.deepseek.harness"
+            || bundle.hasPrefix("com.deepseek.harness.") || name == "DeepSeek Harness"
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]]
+        let window = windows?.first { $0[kCGWindowOwnerPID as String] as? pid_t == pid && $0[kCGWindowLayer as String] as? Int == 0 }
+        return Self(appName: name, bundleId: bundle, windowTitle: window?[kCGWindowName as String] as? String ?? "",
+                    pid: pid, windowId: window?[kCGWindowNumber as String] as? CGWindowID, isDshFrontmost: dsh)
+    }
+
+    mutating func readTitle() {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        if let window = attribute(app, kAXFocusedWindowAttribute), CFGetTypeID(window) == AXUIElementGetTypeID() {
+            windowTitle = attribute(window as! AXUIElement, kAXTitleAttribute) as? String ?? ""
+        }
+    }
+
+    mutating func readFocus() -> Bool {
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.15)
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &value)
+        guard status == .success, let value else { return status == .noValue || status == .attributeUnsupported }
+        guard CFGetTypeID(value) == AXUIElementGetTypeID() else { return false }
+        let focus = value as! AXUIElement
+        AXUIElementSetMessagingTimeout(focus, 0.15)
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(focus, &owner) == .success, owner == pid,
+              let role = attribute(focus, kAXRoleAttribute) as? String else { return false }
+        focusedRole = role
+        var subrole: CFTypeRef?
+        let substatus = AXUIElementCopyAttributeValue(focus, kAXSubroleAttribute as CFString, &subrole)
+        focusedSubrole = subrole as? String ?? ""
+        isSecureField = role == "AXSecureTextField" || focusedSubrole == "AXSecureTextField"
+        isEditableText = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField"].contains(role)
+        guard !isSecureField, [.success, .noValue, .attributeUnsupported].contains(substatus) else { return false }
+        let range = attribute(focus, kAXSelectedTextRangeAttribute)
+        if !isEditableText {
+            var writable = DarwinBoolean(false), names: CFArray?
+            AXUIElementIsAttributeSettable(focus, kAXValueAttribute as CFString, &writable)
+            AXUIElementCopyAttributeNames(focus, &names)
+            isEditableText = writable.boolValue || range != nil || (names as? [String])?.contains(kAXSelectedTextRangeAttribute) == true
+        }
+        if let selected = attribute(focus, kAXSelectedTextAttribute) as? String {
+            selectedText = String(selected.prefix(1500))
+        }
+        if let text = attribute(focus, kAXValueAttribute) as? NSString {
+            var cursor = CFRange(location: text.length, length: 0)
+            if let range, CFGetTypeID(range) == AXValueGetTypeID() {
+                AXValueGetValue(range as! AXValue, .cfRange, &cursor)
+            }
+            let start = max(0, min(cursor.location - 200, text.length - 400))
+            surroundingText = text.substring(with: NSRange(location: start, length: min(400, text.length)))
+        }
+        return true
+    }
+}
+
+private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    AXUIElementCopyAttributeValue(element, name as CFString, &value)
+    return value
+}
+
+private func recognizeWindow(_ id: CGWindowID, pid: pid_t) async -> [String] {
+    guard #available(macOS 14, *) else { return [] }
+    do {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        guard let window = content.windows.first(where: { $0.windowID == id && $0.owningApplication?.processID == pid }),
+              !Task.isCancelled else { return [] }
+        let config = SCStreamConfiguration()
+        config.width = Int(window.frame.width)
+        config.height = Int(window.frame.height)
+        let image = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: window),
+                                                               configuration: config)
+        guard !Task.isCancelled else { return [] }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .fast
+        request.recognitionLanguages = ["zh-Hans", "en-US"]
+        request.usesLanguageCorrection = false
+        try VNImageRequestHandler(cgImage: image).perform([request])
+        var lines: [String] = []
+        for observation in request.results ?? [] {
+            guard let text = observation.topCandidates(1).first?.string else { continue }
+            let line = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))
+            if !line.isEmpty && !lines.contains(line) { lines.append(line) }
+            if lines.count == 24 { break }
+        }
+        return lines
+    } catch { return [] }
+}
