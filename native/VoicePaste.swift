@@ -80,7 +80,7 @@ import CoreGraphics
             event.flags = .maskCommand
             event.post(tap: .cgAnnotatedSessionEventTap)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(60)) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(90)) {
             guard self.board.changeCount != beforeCount else {
                 return completion(nil)
             }
