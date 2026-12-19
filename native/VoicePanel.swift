@@ -94,6 +94,19 @@ private final class MiniWave: NSView {
             check.stroke()
             return
         }
+        if state == "copied" {
+            // Cyan clipboard-ready badge when paste fell back to clipboard so zero text is ever lost.
+            NSColor.systemCyan.withAlphaComponent(0.24).setFill()
+            NSBezierPath(ovalIn: NSRect(x: center.x - 9, y: center.y - 9, width: 18, height: 18)).fill()
+            NSColor.systemCyan.withAlphaComponent(0.96).setFill()
+            NSBezierPath(ovalIn: NSRect(x: center.x - 7, y: center.y - 7, width: 14, height: 14)).fill()
+            let clip = NSBezierPath(roundedRect: NSRect(x: center.x - 3.2, y: center.y - 4.0, width: 6.4, height: 7.4), xRadius: 1.4, yRadius: 1.4)
+            clip.lineWidth = 1.4
+            NSColor(white: 0.06, alpha: 0.95).setStroke()
+            clip.stroke()
+            NSBezierPath(roundedRect: NSRect(x: center.x - 1.7, y: center.y + 2.3, width: 3.4, height: 1.8), xRadius: 0.7, yRadius: 0.7).fill()
+            return
+        }
         if state == "error" {
             NSColor.systemPink.withAlphaComponent(0.9).setFill()
             NSBezierPath(ovalIn: NSRect(x: center.x - 6, y: center.y - 6, width: 12, height: 12)).fill()
@@ -495,7 +508,7 @@ private final class PassthroughView: NSView {
         let clean = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let display = clean.isEmpty ? (state == "preparing" ? "启动中…" : "请说话…") : clean
-        barHideCancel = state == "pasted" || state == "error" || state == "idle"
+        barHideCancel = state == "pasted" || state == "copied" || state == "error" || state == "idle"
         barCancel.isHidden = barHideCancel
         if display != lastBarDisplay {
             lastBarDisplay = display
@@ -527,6 +540,11 @@ private final class PassthroughView: NSView {
             border = NSColor.systemMint.withAlphaComponent(0.88)
             borderW = 1.5
             wash = NSColor.systemMint.withAlphaComponent(0.15)
+            textColor = .white
+        case "copied":
+            border = NSColor.systemCyan.withAlphaComponent(0.88)
+            borderW = 1.5
+            wash = NSColor.systemCyan.withAlphaComponent(0.15)
             textColor = .white
         case "error":
             border = NSColor.systemPink.withAlphaComponent(0.82)
@@ -574,10 +592,10 @@ private final class PassthroughView: NSView {
         switchToAssistant()
         orb.state = state
         if !["listening", "dictating"].contains(state) { meter(0) }
-        stop.isHidden = ["idle", "pasted", "error"].contains(state)
+        stop.isHidden = ["idle", "pasted", "copied", "error"].contains(state)
         titleLine.stringValue = ["idle": "就绪 · Ready", "preparing": "准备中 · Preparing", "listening": "聆听中 · Listening", "transcribing": "转写中 · Decoding",
                                  "dictating": "语音输入 · Dictating", "polishing": "智能润色 · Polishing", "pasted": "已上屏 · Pasted",
-                                 "executing": "执行中 · Running", "steering": "纠偏中 · Steering", "error": "出错 · Error"][state] ?? state
+                                 "copied": "已复制 · Copied", "executing": "执行中 · Running", "steering": "纠偏中 · Steering", "error": "出错 · Error"][state] ?? state
         hintLine.lineBreakMode = (state == "dictating" || state == "listening") ? .byTruncatingHead : .byTruncatingTail
         hintLine.stringValue = hint
         hintLine.frame.size.width = stop.isHidden ? 168 : 136

@@ -178,3 +178,86 @@ test('HTTP control route handles add_term, remove_term, clear_history and clear_
   const r4 = await post({ action: 'clear_memory' })
   assert.equal(r4.code, 200)
 })
+
+test('deterministic replacement rules and voice snippets apply cleanly, persist and survive clearMemory', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-ime-rules-'))
+  try {
+    const memoryPath = join(dir, 'ime-memory.json')
+    const mem = createImeMemory({ memoryPath })
+    mem.addReplacement('OpenLease', 'OpenLess')
+    mem.addReplacement('阿斯特拉', 'Astra')
+    mem.addSnippet('插入邮箱', 'dev@example.com')
+
+    // ASCII word-boundary matching works inside Chinese text but avoids mangling longer English tokens.
+    assert.equal(mem.applyReplacements('学习一下OpenLease和openlease项目，别动MyOpenLeaseApp'), '学习一下OpenLess和OpenLess项目，别动MyOpenLeaseApp')
+    assert.equal(mem.applyReplacements('叫阿斯特拉来看下'), '叫Astra来看下')
+
+    // Punctuation-tolerant snippet trigger match
+    assert.equal(mem.matchSnippet('插入邮箱。'), 'dev@example.com')
+    assert.equal(mem.matchSnippet('  插入邮箱！ '), 'dev@example.com')
+    assert.equal(mem.matchSnippet('请帮我插入邮箱'), null)
+
+    // clearMemory resets learned history/lexicon/corrections but preserves user rules & snippets
+    mem.record({ text: '测试一条历史', rawText: '测试一条历史', mode: 'dictation', live: { appName: 'Notes' } })
+    mem.clearMemory()
+    assert.equal(mem.snapshot().totalHistory, 0)
+    assert.equal(mem.snapshot().replacements.length, 2)
+    assert.equal(mem.snapshot().snippets.length, 1)
+
+    // Persisted on disk across reloads
+    const reloaded = createImeMemory({ memoryPath })
+    assert.equal(reloaded.applyReplacements('试试 openlease'), '试试 OpenLess')
+    assert.equal(reloaded.matchSnippet('插入邮箱'), 'dev@example.com')
+    assert.ok(reloaded.contextFor({ appName: 'Notes' }).knownFixes.includes('OpenLease→OpenLess'))
+
+    reloaded.removeReplacement('OpenLease')
+    reloaded.removeSnippet('插入邮箱')
+    assert.equal(reloaded.snapshot().replacements.length, 1)
+    assert.equal(reloaded.snapshot().snippets.length, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('HTTP control route handles replacements, snippets and repolish actions', async () => {
+  const mem = createImeMemory({ persist: false })
+  const route = controlRoute(
+    { speechController: { catalog: () => ({ maxAudioBytes: 1024 * 1024 }) } },
+    {
+      addReplacement: (w, r) => mem.addReplacement(w, r),
+      removeReplacement: id => mem.removeReplacement(id),
+      addSnippet: (tr, c) => mem.addSnippet(tr, c),
+      removeSnippet: id => mem.removeSnippet(id),
+      repolish: async (text, mode) => `${mode}:${text}`,
+    },
+    new AbortController().signal,
+  )
+  async function post(payload) {
+    const req = Readable.from([Buffer.from(JSON.stringify(payload))])
+    req.method = 'POST'
+    req.socket = { remoteAddress: '127.0.0.1' }
+    req.headers = { host: '127.0.0.1:1234', 'content-type': 'application/json' }
+    const res = { writeHead(code) { this.code = code }, end(str) { this.data = JSON.parse(str) } }
+    await route.handler(req, res, { principal: { kind: 'owner' } })
+    return res
+  }
+
+  const r1 = await post({ action: 'add_replacement', wrong: 'OpenLease', right: 'OpenLess' })
+  assert.equal(r1.code, 200)
+  assert.equal(r1.data.memory.replacements.length, 1)
+  const repId = r1.data.memory.replacements[0].id
+  const r2 = await post({ action: 'remove_replacement', id: repId })
+  assert.equal(r2.code, 200)
+  assert.equal(r2.data.memory.replacements.length, 0)
+
+  const s1 = await post({ action: 'add_snippet', trigger: '常用签名', content: 'Best,\nAlice' })
+  assert.equal(s1.code, 200)
+  assert.equal(s1.data.memory.snippets.length, 1)
+  const s2 = await post({ action: 'remove_snippet', id: s1.data.memory.snippets[0].id })
+  assert.equal(s2.code, 200)
+  assert.equal(s2.data.memory.snippets.length, 0)
+
+  const p1 = await post({ action: 'repolish', text: '测试文本', mode: 'en' })
+  assert.equal(p1.code, 200)
+  assert.equal(p1.data.text, 'en:测试文本')
+})

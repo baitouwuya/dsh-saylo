@@ -127,6 +127,34 @@ def main() -> None:
             cmd = msg.get("cmd")
             if cmd == "ping":
                 emit({"id": req_id, "ok": True, "pong": True, "loaded": loaded_model})
+            elif cmd == "warmup":
+                model_id = str(msg.get("model") or "mlx-community/Qwen3-ASR-1.7B-8bit").strip()
+                t0 = time.perf_counter()
+                s, load_sec = ensure_session(model_id)
+                warm_sec = 0.0
+                if load_sec > 0.0:
+                    tw = time.perf_counter()
+                    try:
+                        silence = np.zeros(int(SAMPLE_RATE * 0.12), dtype=np.float32)
+                        st = s.init_streaming(
+                            context="",
+                            chunk_size_sec=1.0,
+                            unfixed_chunk_num=1,
+                            finalization_mode="accuracy",
+                        )
+                        st = s.feed_audio(silence, st)
+                        s.finish_streaming(st)
+                    except Exception:
+                        pass
+                    warm_sec = time.perf_counter() - tw
+                emit({
+                    "id": req_id,
+                    "ok": True,
+                    "loaded": loaded_model,
+                    "loadSeconds": round(load_sec, 3),
+                    "warmSeconds": round(warm_sec, 3),
+                    "totalSeconds": round(time.perf_counter() - t0, 3),
+                })
             elif cmd == "quit":
                 emit({"id": req_id, "ok": True})
                 break

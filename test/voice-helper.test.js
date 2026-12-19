@@ -63,7 +63,7 @@ function fixture(t, { stubborn, overrides, ...options } = {}) {
 test('native NDJSON handles split/coalesced frames, submits PCM once and forwards status, settings and focus', async t => {
   const { ctx, children: [p], calls } = fixture(t)
   await until(() => p.messages.length === 3)
-  assert.deepEqual(p.messages, [{ type: 'settings', enabled: true, floatingWidget: true, inputMode: 'smart', pttHotkey: 'right_option',
+  assert.deepEqual(p.messages, [{ type: 'settings', enabled: true, floatingWidget: true, soundCues: true, hardwareAec: false, inputMode: 'smart', pttHotkey: 'right_option',
     triggerMode: 'hold', secondaryHotkey: 'option+space', secondaryAction: 'agent', screenContext: true, micWarmMode: 'smart', voiceApproval: true },
     { type: 'status', state: 'idle' }, { type: 'approval', approval: null }])
   p.send(start.slice(0, 7))
@@ -228,6 +228,22 @@ test('native context and intent reach the coordinator; paste waits for its own r
   await p.done
   assert.deepEqual(attempts, Array(3).fill('dictation'))
   assert.deepEqual(completed, ['hold-1'])
+})
+
+test('paste_result propagates clipboard fallback mode so caller can show zero-loss copied indicator', async t => {
+  const outcomes = []
+  const { children: [p] } = fixture(t, { overrides: {
+    beginWidgetCapture() { return 'hold-clip' },
+    async submitAudioBuffer(id, pcm, format, live, paste) {
+      outcomes.push(await paste('keep me safe', 88))
+    },
+  } })
+  await until(() => p.messages.length === 3)
+  p.send(frame('ptt_start', { intent: 'dictation' }) + frame('ptt_audio', { sampleRate: 16000, pcmBase64: 'AQI=', context: { pid: 88 } }))
+  await until(() => p.messages.at(-1)?.type === 'paste_text')
+  p.send(frame('paste_result', { id: 'hold-clip', ok: true, mode: 'clipboard' }))
+  await until(() => outcomes.length === 1)
+  assert.deepEqual(outcomes, [{ mode: 'clipboard' }])
 })
 
 test('auto-release is bound to the native hold, never submits twice and ignores manual-first release, stale ids and approvals', async t => {

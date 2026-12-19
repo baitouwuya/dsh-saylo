@@ -103,6 +103,7 @@ private final class ReadyLatch: @unchecked Sendable {
     private var timer: Timer?
     private var tail: Task<Void, Never>?
     private var keepWarm = false
+    private var hardwareAec = false
     var onReady: () -> Void = {}
     var onLevel: (CGFloat) -> Void = { _ in }
     var onChunk: (Data) -> Void = { _ in }
@@ -123,6 +124,15 @@ private final class ReadyLatch: @unchecked Sendable {
         keepWarm = wanted
         if wanted && Self.micStatus == "authorized" { open() }
         if !wanted && press == nil { close() }
+    }
+
+    func setHardwareAec(_ enabled: Bool) {
+        guard enabled != hardwareAec else { return }
+        hardwareAec = enabled
+        if press == nil && (engine != nil || opening) {
+            close()
+            if keepWarm && Self.micStatus == "authorized" { open() }
+        }
     }
 
     func begin(preRoll: Bool = true) {
@@ -165,22 +175,25 @@ private final class ReadyLatch: @unchecked Sendable {
         let epoch = engineEpoch
         let sink = samples
         let latch = ReadyLatch()
-        // VoiceProcessingIO / AVAudioEngine startup blocks CoreAudio for ~250-600ms;
+        let useAec = hardwareAec
+        // AVAudioEngine startup (especially VoiceProcessingIO when hardwareAec is on) can block CoreAudio;
         // run it off @MainActor so the floating capsule appears on the very first frame.
         Self.audioQueue.async { [weak self] in
             let audio = AVAudioEngine(), input = audio.inputNode
-            do {
-                try input.setVoiceProcessingEnabled(true)
-                input.isVoiceProcessingBypassed = false
-                input.isVoiceProcessingAGCEnabled = true
-                if #available(macOS 14.0, *) {
-                    input.voiceProcessingOtherAudioDuckingConfiguration = .init(
-                        enableAdvancedDucking: false,
-                        duckingLevel: .min
-                    )
+            if useAec {
+                do {
+                    try input.setVoiceProcessingEnabled(true)
+                    input.isVoiceProcessingBypassed = false
+                    input.isVoiceProcessingAGCEnabled = true
+                    if #available(macOS 14.0, *) {
+                        input.voiceProcessingOtherAudioDuckingConfiguration = .init(
+                            enableAdvancedDucking: false,
+                            duckingLevel: .min
+                        )
+                    }
+                } catch {
+                    // Fall back cleanly if an external/virtual audio device does not support VoiceProcessingIO.
                 }
-            } catch {
-                // Fall back cleanly if an external/virtual audio device does not support VoiceProcessingIO.
             }
             let format = input.outputFormat(forBus: 0)
             guard format.channelCount > 0, format.sampleRate > 0,

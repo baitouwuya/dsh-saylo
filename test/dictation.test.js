@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { appCategory, dictate, privateContext, recognitionContext } from '../lib/dictation.js'
+import { appCategory, dictate, privateContext, recognitionContext, repolishText } from '../lib/dictation.js'
 import { buildContextPrompt, CUSTOM_PROVIDER_ID, QWEN_PROVIDER_ID } from '../lib/stt-providers.js'
 import { defaults } from '../lib/settings.js'
 
@@ -130,4 +130,24 @@ test('polishModel routes dictation polishing to any configured DSH provider/mode
   await run(ctx, '嗯你好世界', { appName: 'Notes' }, { ...defaults, polishModel: 'google/gemini-3.8-flash' })
   assert.equal(ctx.calls[0].route.provider, 'google')
   assert.equal(ctx.calls[0].route.model, 'gemini-3.8-flash')
+})
+
+test('customPolishPrompt injects user preference and repolishText supports concise/en modes', async () => {
+  const { validateSettings } = await import('../lib/settings.js')
+  assert.equal(validateSettings({ customPolishPrompt: '中英文之间加空格' }).customPolishPrompt, '中英文之间加空格')
+  assert.throws(() => validateSettings({ customPolishPrompt: 'x'.repeat(301) }), TypeError)
+
+  const ctx = model('使用 Qwen3 优化延迟')
+  await run(ctx, '使用Qwen3优化延迟', { appName: 'Notes' }, { ...defaults, customPolishPrompt: '中英文之间加空格' })
+  assert.match(ctx.calls[0].system, /中英文之间加空格/)
+
+  const enCtx = model('Optimize Qwen3 latency.')
+  const translated = await repolishText(enCtx, '优化 Qwen3 延迟', 'en', defaults)
+  assert.equal(translated, 'Optimize Qwen3 latency.')
+  assert.match(enCtx.calls[0].system, /idiomatic English/)
+
+  const conciseCtx = model('优化延迟')
+  const trimmed = await repolishText(conciseCtx, '我就是想把那个延迟稍微优化一下下', 'concise', { ...defaults, customPolishPrompt: '直接输出短句' })
+  assert.equal(trimmed, '优化延迟')
+  assert.match(conciseCtx.calls[0].system, /直接输出短句/)
 })

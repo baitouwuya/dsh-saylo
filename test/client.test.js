@@ -183,3 +183,27 @@ test('guided voiceprint enrollment displays reading prompt, records via click st
   assert.match(f.render().text, /朗读示例 2 \/ 3/)
   f.dispose()
 })
+
+test('history entries support one-click concise and English repolish actions', async () => {
+  const f = desktop()
+  f.status.memory = {
+    history: [{ id: 'h1', text: '我先试了方案A后来改成了方案B', rawText: '嗯我先试了方案A后来改成了方案B', mode: 'dictation', appName: 'Notes', createdAt: Date.now() }],
+    totalHistory: 1, termCount: 0, correctionCount: 0, topTerms: [], replacements: [], snippets: [],
+  }
+  const origFetch = f.sandbox.fetch
+  f.sandbox.fetch = async (path, opts) => {
+    const body = opts?.body && JSON.parse(opts.body)
+    if (body?.action === 'repolish') {
+      f.calls.push(body)
+      return { ok: true, json: async () => ({ text: 'Switched from plan A to plan B.' }) }
+    }
+    return origFetch(path, opts)
+  }
+  f.render(); await tick()
+  const view = f.render()
+  await view.button('译英文').onClick()
+  await tick()
+  assert.deepEqual(f.calls.at(-1), { action: 'repolish', text: '我先试了方案A后来改成了方案B', mode: 'en' })
+  assert.match(f.render().text, /Switched from plan A to plan B\./)
+  f.dispose()
+})

@@ -7,12 +7,15 @@ import IOKit.hidsystem
     private var hotkey = "off", secondary = "off", secondaryAction = "agent", inputMode = "smart", triggerMode = "hold", secondaryTriggerMode = "hold"
     private var toggleLatched = false
     private var releasing = false
+    private var swallowEscapeUp = false
+    private var readyCuePlayed = false
     private var lastAutoFinishAt: TimeInterval = 0
     private var pressedAt: TimeInterval = 0
     private var screenContext = true
     private var intent = "auto"
     private var context: VoiceContext?
     private let paste = VoicePaste()
+    private let sound = VoiceSound()
     private var noKeys: Bool { hotkey == "off" && secondary == "off" }
     private var enabled = false
     private let capture = VoiceCapture()
@@ -48,7 +51,14 @@ import IOKit.hidsystem
     }
 
     private func start() {
-        capture.onReady = { [weak self] in self?.render() }
+        capture.onReady = { [weak self] in
+            guard let self else { return }
+            if self.source != nil && !self.releasing && !self.readyCuePlayed {
+                self.readyCuePlayed = true
+                self.sound.play(.ready)
+            }
+            self.render()
+        }
         capture.onError = { [weak self] code, message in self?.fail(code, message) }
         capture.onLevel = { [weak self] value in self?.panel.meter(value) }
         capture.onChunk = { [weak self] chunk in
@@ -116,6 +126,9 @@ import IOKit.hidsystem
             secondaryAction = msg["secondaryAction"] as? String ?? "agent"
             inputMode = msg["inputMode"] as? String ?? "smart"
             screenContext = msg["screenContext"] as? Bool == true
+            sound.enabled = msg["soundCues"] as? Bool ?? true
+            let aec = msg["hardwareAec"] as? Bool ?? false
+            capture.setHardwareAec(aec)
             if next != hotkey || second != secondary || !enabled {
                 cancel("settings")
                 hotkey = next
@@ -126,14 +139,24 @@ import IOKit.hidsystem
             render(immediateHide: true)
             send(["type": "settings_applied", "micWarmMode": warmMode, "pttHotkey": hotkey, "triggerMode": triggerMode,
                   "secondaryHotkey": secondary, "secondaryTriggerMode": secondaryTriggerMode, "secondaryAction": secondaryAction,
-                  "inputMode": inputMode, "screenContext": screenContext])
+                  "inputMode": inputMode, "screenContext": screenContext, "soundCues": sound.enabled, "hardwareAec": aec])
         case "paste_text":
             guard let id = msg["id"] as? String, let text = msg["text"] as? String, !text.isEmpty else {
                 return send(["type": "error", "code": "protocol_error", "message": "Invalid paste command"])
             }
-            paste.paste(text, targetPid: msg["targetPid"] as? pid_t) { [weak self] error in
-                var reply: [String: Any] = ["type": "paste_result", "id": id, "ok": error == nil]
-                reply["error"] = error
+            paste.paste(text, targetPid: msg["targetPid"] as? pid_t) { [weak self] outcome in
+                var reply: [String: Any] = ["type": "paste_result", "id": id]
+                switch outcome {
+                case .pasted:
+                    reply["ok"] = true
+                    reply["mode"] = "pasted"
+                case .copied:
+                    reply["ok"] = true
+                    reply["mode"] = "clipboard"
+                case .failed(let error):
+                    reply["ok"] = false
+                    reply["error"] = error
+                }
                 self?.send(reply)
             }
         case "approval":
@@ -174,12 +197,15 @@ import IOKit.hidsystem
             transcript = msg["lastTranscript"] as? String ?? ""
             if source == nil && !["transcribing", "polishing"].contains(state) { livePartial = "" }
             if ["executing", "steering", "listening"].contains(state) { dictationFlow = false }
-            else if ["polishing", "pasted"].contains(state) { dictationFlow = true }
+            else if ["polishing", "pasted", "copied"].contains(state) { dictationFlow = true }
+            if ["pasted", "copied"].contains(state) && !["pasted", "copied"].contains(prevState) {
+                sound.play(.done)
+            }
             if isActive(prevState) && !isActive(state) { startCooldown() }
             refreshWarmth()
             if noKeys && isActive(prevState) != isActive(state) { monitor() }
             let silentFinish = prevState == "transcribing" && state == "idle" && problem.isEmpty && transcript == prevTranscript
-            render(immediateHide: silentFinish || prevState == "pasted")
+            render(immediateHide: silentFinish || prevState == "pasted" || prevState == "copied")
         case "stop": cancel("host", notify: false)
         case "hide": cancel("hidden"); hideTimer?.invalidate(); hideTimer = nil; wasActive = false; if NSScreen.main != nil { panel.show(false) }
         case "show": if enabled, NSScreen.main != nil { hideTimer?.invalidate(); hideTimer = nil; panel.show(true) }
@@ -217,12 +243,12 @@ import IOKit.hidsystem
             dictationHasSelection = !(live?.selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         } else if approval != nil || ["executing", "steering", "listening"].contains(state) {
             dictationFlow = false
-        } else if ["polishing", "pasted"].contains(state) {
+        } else if ["polishing", "pasted", "copied"].contains(state) {
             dictationFlow = true
         }
         let preparing = source != nil && !releasing && !capture.isReady
         let effective = source == nil ? state : releasing ? "transcribing" : preparing ? "preparing" : dictating ? "dictating" : "listening"
-        let useDictationBar = approval == nil && feedback == nil && (dictationFlow || ["dictating", "polishing", "pasted"].contains(effective))
+        let useDictationBar = approval == nil && feedback == nil && (dictationFlow || ["dictating", "polishing", "pasted", "copied"].contains(effective))
         let barContent: (String, Bool)
         switch effective {
         case "preparing":
@@ -236,6 +262,8 @@ import IOKit.hidsystem
             barContent = !livePartial.isEmpty ? (livePartial, false) : ("润色中…", true)
         case "pasted":
             barContent = !transcript.isEmpty ? (transcript, false) : ("已上屏", false)
+        case "copied":
+            barContent = !transcript.isEmpty ? ("已复制 · ⌘V  \(transcript)", false) : ("已复制到剪贴板 · ⌘V 粘贴", false)
         case "error":
             barContent = (!problem.isEmpty ? problem : "语音输入出错", false)
         default:
@@ -261,8 +289,8 @@ import IOKit.hidsystem
             panel.show(true)
             return
         }
-        if effective == "pasted" {
-            // The coordinator clears this transient state after 1.2 seconds.
+        if effective == "pasted" || effective == "copied" {
+            // The coordinator clears this transient state after 1.2s (pasted) or 2.4s (copied).
             wasActive = false
             panel.show(true)
             return
@@ -314,6 +342,7 @@ import IOKit.hidsystem
         if approval != nil && !voiceApproval { return }
         source = from
         toggleLatched = latched
+        readyCuePlayed = false
         livePartial = ""
         dictationHasSelection = false
         intent = from == secondary ? secondaryAction : inputMode == "smart" ? "auto" : inputMode
@@ -324,6 +353,10 @@ import IOKit.hidsystem
         problem = ""
         // Render the floating capsule immediately before IPC/CoreAudio work so wake-up feels instant.
         render()
+        if capture.isReady {
+            readyCuePlayed = true
+            sound.play(.ready)
+        }
         var event = ["type": "ptt_start", "source": from, "intent": intent, "holdId": capture.holdID.uuidString]
         event["requestId"] = approval?.id
         send(event)
@@ -366,6 +399,7 @@ import IOKit.hidsystem
         guard source != nil else { return }
         releasing = false
         toggleLatched = false
+        readyCuePlayed = false
         livePartial = ""
         dictationFlow = false
         dictationHasSelection = false
@@ -387,11 +421,14 @@ import IOKit.hidsystem
     }
 
     private func stop() {
+        let active = source != nil || isActive(state)
+        if active { sound.play(.cancel) }
         if source != nil {
             cancel("stop", notify: false)
         } else {
             releasing = false
             toggleLatched = false
+            readyCuePlayed = false
             livePartial = ""
             dictationFlow = false
             dictationHasSelection = false
@@ -472,10 +509,26 @@ import IOKit.hidsystem
 
     private func key(_ event: NSEvent) -> Bool {
         let code = event.keyCode, flags = event.modifierFlags
-        if event.type == .keyDown && code == 53 && !event.isARepeat {
-            if source != nil { cancel("escape") }
-            else if isActive(state) { stop() }
-            return false
+        if code == 53 {
+            if event.type == .keyDown {
+                if source != nil || isActive(state) {
+                    if !event.isARepeat {
+                        if source != nil {
+                            sound.play(.cancel)
+                            cancel("escape")
+                        } else {
+                            stop()
+                        }
+                    }
+                    swallowEscapeUp = true
+                    return true
+                }
+                return false
+            }
+            if event.type == .keyUp && swallowEscapeUp {
+                swallowEscapeUp = false
+                return true
+            }
         }
         guard !noKeys, source != "button" else { return false }
         let mods = flags.intersection([.command, .control, .shift, .option])
