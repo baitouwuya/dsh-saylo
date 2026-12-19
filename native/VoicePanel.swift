@@ -103,14 +103,19 @@ private final class MiniWave: NSView {
             return
         }
         if state == "preparing" {
-            for i in 0..<3 {
-                let pulse = 0.35 + 0.65 * (0.5 + 0.5 * sin(time * 7.5 - Double(i) * 1.1))
-                let r = 1.7 + CGFloat(pulse) * 0.9
-                let x = center.x + CGFloat(i - 1) * 5.2
-                NSColor.systemOrange.blended(withFraction: CGFloat(pulse) * 0.4, of: .systemYellow)?
-                    .withAlphaComponent(0.45 + CGFloat(pulse) * 0.55).setFill()
-                NSBezierPath(ovalIn: NSRect(x: x - r, y: center.y - r, width: r * 2, height: r * 2)).fill()
-            }
+            // Distinct rotating amber loader arc so preparing is unmistakable from live listening.
+            let r: CGFloat = 6.5
+            NSColor.systemOrange.withAlphaComponent(0.22).setStroke()
+            let track = NSBezierPath(ovalIn: NSRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+            track.lineWidth = 2.0
+            track.stroke()
+            let startDeg = CGFloat((time * 260).truncatingRemainder(dividingBy: 360))
+            let arc = NSBezierPath()
+            arc.appendArc(withCenter: center, radius: r, startAngle: -startDeg, endAngle: -startDeg - 125, clockwise: true)
+            arc.lineWidth = 2.2
+            arc.lineCapStyle = .round
+            NSColor.systemOrange.setStroke()
+            arc.stroke()
             return
         }
         let maxHeights: [CGFloat] = [9, 14, 17, 14, 9]
@@ -122,19 +127,19 @@ private final class MiniWave: NSView {
                 energy = 0.25 + 0.72 * CGFloat(0.5 + 0.5 * phase)
             } else {
                 let live = history[i]
-                let breath = 0.14 + 0.08 * CGFloat(0.5 + 0.5 * phase)
-                energy = min(1, max(breath, live * 1.15))
+                let breath = 0.18 + 0.10 * CGFloat(0.5 + 0.5 * phase)
+                energy = min(1, max(breath, live * 1.25))
             }
-            let h = 3.2 + (maxHeights[i] - 3.2) * energy
+            let h = 3.6 + (maxHeights[i] - 3.6) * energy
             let tint: NSColor
             if processing {
                 tint = NSColor.systemPurple.blended(withFraction: CGFloat(i) / 4.0, of: .systemOrange) ?? .systemPurple
             } else {
                 tint = NSColor.systemMint.blended(withFraction: CGFloat(i) / 4.0, of: .cyan) ?? .systemMint
             }
-            tint.withAlphaComponent(0.92).setFill()
+            tint.withAlphaComponent(0.96).setFill()
             let x = center.x + CGFloat(i - 2) * 3.6 - 1
-            NSBezierPath(roundedRect: NSRect(x: x, y: center.y - h / 2, width: 2, height: h), xRadius: 1, yRadius: 1).fill()
+            NSBezierPath(roundedRect: NSRect(x: x, y: center.y - h / 2, width: 2.1, height: h), xRadius: 1.05, yRadius: 1.05).fill()
         }
     }
 }
@@ -143,21 +148,39 @@ private final class CapsuleLabel: NSTextField {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+private final class PassthroughView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        for subview in subviews.reversed() where !subview.isHidden {
+            let converted = convert(point, to: subview)
+            if let hit = subview.hitTest(converted) { return hit }
+        }
+        return nil
+    }
+}
+
 @MainActor final class VoicePanel: NSPanel {
     private enum Mode { case assistant, dictationBar }
-    private static let barHeight: CGFloat = 34
-    private static let barMinWidth: CGFloat = 112
+    private static let barActiveHeight: CGFloat = 34
+    private static let barPreparingHeight: CGFloat = 28
+    private static let barMinWidth: CGFloat = 108
     private static let barMaxWidthCap: CGFloat = 680
+    private static let barStageHeight: CGFloat = 58
+    private static let barStagePadX: CGFloat = 20
     private static let barTopMargin: CGFloat = 8
     private static let barTextX: CGFloat = 38
 
+    private let root = PassthroughView(frame: .zero)
+    private let assistantGlass = NSVisualEffectView(frame: .zero)
     private let orb = VoiceOrb(frame: NSRect(x: 5, y: 5, width: 54, height: 54))
     private let titleLine = CapsuleLabel(labelWithString: "")
     private let hintLine = CapsuleLabel(labelWithString: "")
     private let stop = PressTarget(frame: NSRect(x: 201, y: 16, width: 32, height: 32))
     private let strip = NSView(frame: NSRect(x: 0, y: 0, width: 276, height: 64))
 
-    private let bar = NSView(frame: NSRect(x: 0, y: 0, width: 148, height: 34))
+    // Fixed-stage subview pill for dictationBar: animates at 60fps with ZERO NSWindow resize or backdrop flicker!
+    private let barShadow = NSView(frame: .zero)
+    private let barGlass = NSVisualEffectView(frame: .zero)
+    private let barTint = NSView(frame: .zero)
     private let miniWave = MiniWave(frame: NSRect(x: 10, y: 7, width: 20, height: 20))
     private let barLabel = CapsuleLabel(labelWithString: "")
     private let barCancel = PressTarget(frame: NSRect(x: 122, y: 8, width: 18, height: 18))
@@ -165,6 +188,12 @@ private final class CapsuleLabel: NSTextField {
     private var mode: Mode = .assistant
     private var assistantOrigin: NSPoint?
     private var barScreen: NSScreen?
+    private var currentBarWidth: CGFloat = 108
+    private var targetBarWidth: CGFloat = 108
+    private var currentBarHeight: CGFloat = 34
+    private var targetBarHeight: CGFloat = 34
+    private var barHideCancel = false
+    private var lastBarDisplay = ""
     private var approvalView: VoiceApprovalCard?
     private var displayed: VoiceApproval?
     private var animation: Timer?
@@ -184,18 +213,24 @@ private final class CapsuleLabel: NSTextField {
         hasShadow = true
         backgroundColor = .clear
         isOpaque = false
-        let glass = NSVisualEffectView(frame: NSRect(origin: .zero, size: rect.size))
-        glass.appearance = NSAppearance(named: .darkAqua)
-        glass.material = .hudWindow
-        glass.blendingMode = .behindWindow
-        glass.state = .active
-        glass.wantsLayer = true
-        glass.layer?.cornerRadius = 32
-        glass.layer?.masksToBounds = true
-        glass.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
-        glass.layer?.borderWidth = 1
-        contentView = glass
-        glass.addSubview(strip)
+
+        root.frame = NSRect(origin: .zero, size: rect.size)
+        root.autoresizingMask = [.width, .height]
+        contentView = root
+
+        assistantGlass.frame = NSRect(origin: .zero, size: rect.size)
+        assistantGlass.autoresizingMask = [.width, .height]
+        assistantGlass.appearance = NSAppearance(named: .darkAqua)
+        assistantGlass.material = .hudWindow
+        assistantGlass.blendingMode = .behindWindow
+        assistantGlass.state = .active
+        assistantGlass.wantsLayer = true
+        assistantGlass.layer?.cornerRadius = 32
+        assistantGlass.layer?.masksToBounds = true
+        assistantGlass.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        assistantGlass.layer?.borderWidth = 1
+        root.addSubview(assistantGlass)
+        assistantGlass.addSubview(strip)
         orb.down = press
         orb.up = release
         orb.toolTip = "长按说话 · Hold to talk"
@@ -222,29 +257,53 @@ private final class CapsuleLabel: NSTextField {
         stop.down = cancel
         session.down = focus
 
-        // Dedicated slim top-center expanding bar for Voice Input Method (dictation).
-        bar.isHidden = true
-        bar.autoresizingMask = [.width, .height]
-        bar.addSubview(miniWave)
+        // Dedicated slim top-center expanding pill for Voice Input Method (dictation).
+        barShadow.isHidden = true
+        barShadow.wantsLayer = true
+        barShadow.shadow = {
+            let s = NSShadow()
+            s.shadowColor = NSColor.black.withAlphaComponent(0.42)
+            s.shadowBlurRadius = 12
+            s.shadowOffset = NSSize(width: 0, height: -3)
+            return s
+        }()
+
+        barGlass.appearance = NSAppearance(named: .darkAqua)
+        barGlass.material = .hudWindow
+        barGlass.blendingMode = .behindWindow
+        barGlass.state = .active
+        barGlass.wantsLayer = true
+        barGlass.layer?.cornerRadius = Self.barActiveHeight / 2
+        barGlass.layer?.masksToBounds = true
+        barGlass.layer?.borderColor = NSColor.white.withAlphaComponent(0.2).cgColor
+        barGlass.layer?.borderWidth = 1.25
+        barShadow.addSubview(barGlass)
+
+        barTint.wantsLayer = true
+        barTint.autoresizingMask = [.width, .height]
+        barGlass.addSubview(barTint)
+
+        barGlass.addSubview(miniWave)
         barLabel.frame = NSRect(x: Self.barTextX, y: 8, width: 78, height: 18)
         barLabel.font = .systemFont(ofSize: 13, weight: .medium)
         barLabel.textColor = .white
+        barLabel.alignment = .left
         barLabel.lineBreakMode = .byTruncatingHead
         barLabel.maximumNumberOfLines = 1
         barLabel.usesSingleLineMode = true
         barLabel.cell?.truncatesLastVisibleLine = true
-        barLabel.autoresizingMask = [.width]
-        bar.addSubview(barLabel)
+        barGlass.addSubview(barLabel)
+
         let cancelIcon = NSImageView(frame: barCancel.bounds.insetBy(dx: 1, dy: 1))
         cancelIcon.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "取消 · Cancel")
         cancelIcon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
         cancelIcon.contentTintColor = NSColor.white.withAlphaComponent(0.45)
         barCancel.toolTip = "取消输入 · Esc"
-        barCancel.autoresizingMask = [.minXMargin]
         barCancel.addSubview(cancelIcon)
         barCancel.down = cancel
-        bar.addSubview(barCancel)
-        glass.addSubview(bar)
+        barGlass.addSubview(barCancel)
+
+        root.addSubview(barShadow)
     }
 
     func show(_ visible: Bool) {
@@ -252,6 +311,7 @@ private final class CapsuleLabel: NSTextField {
             animation?.invalidate()
             animation = nil
             barScreen = nil
+            lastBarDisplay = ""
             orderOut(nil)
             return
         }
@@ -265,11 +325,14 @@ private final class CapsuleLabel: NSTextField {
             }
         }
         if animation == nil {
-            let timer = Timer(timeInterval: 1 / 30, repeats: true) { [weak self] _ in
+            let timer = Timer(timeInterval: 1 / 60, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    if self.mode == .dictationBar { self.miniWave.tick() }
-                    else { self.orb.tick() }
+                    if self.mode == .dictationBar {
+                        self.tickDictationBar()
+                    } else {
+                        self.orb.tick()
+                    }
                 }
             }
             animation = timer
@@ -277,12 +340,53 @@ private final class CapsuleLabel: NSTextField {
         }
     }
 
+    private func tickDictationBar() {
+        miniWave.tick()
+        let dw = targetBarWidth - currentBarWidth
+        let dh = targetBarHeight - currentBarHeight
+        if abs(dw) > 0.35 || abs(dh) > 0.2 {
+            currentBarWidth += dw * 0.24
+            currentBarHeight += dh * 0.28
+            layoutBarPill()
+        } else if currentBarWidth != targetBarWidth || currentBarHeight != targetBarHeight {
+            currentBarWidth = targetBarWidth
+            currentBarHeight = targetBarHeight
+            layoutBarPill()
+        }
+    }
+
+    private func layoutBarPill() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let stageW = root.bounds.width
+        let stageH = root.bounds.height
+        let w = round(currentBarWidth)
+        let h = round(currentBarHeight)
+        let x = round((stageW - w) / 2)
+        // Pin the top edge cleanly at barTopMargin below the menu bar so height changes bloom downward smoothly.
+        let y = round(stageH - Self.barTopMargin - h)
+        let pillRect = NSRect(x: x, y: y, width: w, height: h)
+        barShadow.frame = pillRect
+        barGlass.frame = NSRect(origin: .zero, size: pillRect.size)
+        barGlass.layer?.cornerRadius = h / 2
+        barTint.frame = barGlass.bounds
+        let waveY = round((h - 20) / 2)
+        miniWave.frame = NSRect(x: 10, y: waveY, width: 20, height: 20)
+        let rightInset: CGFloat = barHideCancel ? 14 : 32
+        let labelY = round((h - 18) / 2)
+        barLabel.frame = NSRect(x: Self.barTextX, y: labelY, width: max(20, w - Self.barTextX - rightInset), height: 18)
+        let cancelY = round((h - 18) / 2)
+        barCancel.frame = NSRect(x: w - 26, y: cancelY, width: 18, height: 18)
+    }
+
     private func switchToAssistant() {
         guard mode != .assistant else { return }
         mode = .assistant
         barScreen = nil
-        bar.isHidden = true
-        strip.isHidden = false
+        barShadow.isHidden = true
+        assistantGlass.isHidden = false
+        hasShadow = true
         isMovableByWindowBackground = true
         let extra = approvalView?.frame.height ?? 0
         let width: CGFloat = displayed == nil ? 276 : 360
@@ -291,10 +395,8 @@ private final class CapsuleLabel: NSTextField {
         let saved = assistantOrigin ?? NSPoint(x: screen.midX - width / 2, y: screen.minY + 36)
         let x = max(screen.minX, min(saved.x, screen.maxX - width))
         let y = max(screen.minY, min(saved.y, screen.maxY - size.height))
-        if let glass = contentView {
-            glass.layer?.cornerRadius = displayed == nil ? 32 : 19
-            glass.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
-        }
+        assistantGlass.layer?.cornerRadius = displayed == nil ? 32 : 19
+        assistantGlass.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
         strip.setFrameOrigin(NSPoint(x: (width - 276) / 2, y: extra))
         setFrame(NSRect(origin: NSPoint(x: x, y: y), size: size), display: true, animate: false)
         invalidateShadow()
@@ -302,7 +404,7 @@ private final class CapsuleLabel: NSTextField {
 
     func approval(_ card: VoiceApproval?, hint: String, choose: @escaping (String, String) -> Void) {
         if card != nil { switchToAssistant() }
-        if card != displayed, let glass = contentView {
+        if card != displayed {
             displayed = card
             approvalView?.removeFromSuperview()
             approvalView = card.map { VoiceApprovalCard($0, choose: choose) }
@@ -313,13 +415,13 @@ private final class CapsuleLabel: NSTextField {
                 let screen = (self.screen ?? NSScreen.main)!.visibleFrame
                 let x = max(screen.minX, min(frame.midX - width / 2, screen.maxX - width))
                 let y = max(screen.minY, min(frame.minY, screen.maxY - size.height))
-                glass.layer?.cornerRadius = card == nil ? 32 : 19
+                assistantGlass.layer?.cornerRadius = card == nil ? 32 : 19
                 strip.setFrameOrigin(NSPoint(x: (width - 276) / 2, y: extra))
-                if let view = approvalView { glass.addSubview(view) }
+                if let view = approvalView { assistantGlass.addSubview(view) }
                 setFrame(NSRect(origin: NSPoint(x: x, y: y), size: size), display: true, animate: isVisible)
                 invalidateShadow()
             } else if let view = approvalView {
-                glass.addSubview(view)
+                assistantGlass.addSubview(view)
             }
         }
         approvalView?.setHint(hint)
@@ -332,85 +434,103 @@ private final class CapsuleLabel: NSTextField {
 
     private func updateDictationBar(state: String, text: String, muted: Bool) {
         let entering = mode != .dictationBar
+        let activeScreen = barScreen ?? NSScreen.main ?? NSScreen.screens.first
+        if barScreen == nil { barScreen = activeScreen }
+        guard let visible = activeScreen?.visibleFrame else { return }
+
+        let maxWidth = min(Self.barMaxWidthCap, max(360, floor(visible.width * 0.56)))
+        let stageWidth = maxWidth + Self.barStagePadX * 2
+        let stageRect = NSRect(
+            x: round(visible.midX - stageWidth / 2),
+            y: round(visible.maxY - Self.barStageHeight),
+            width: stageWidth,
+            height: Self.barStageHeight
+        )
+
         if entering {
             if displayed == nil { assistantOrigin = frame.origin }
             mode = .dictationBar
-            strip.isHidden = true
-            bar.isHidden = false
+            assistantGlass.isHidden = true
+            barShadow.isHidden = false
+            hasShadow = false
             isMovableByWindowBackground = false
+            setFrame(stageRect, display: true, animate: false)
+        } else if abs(frame.width - stageRect.width) > 1 || abs(frame.origin.x - stageRect.origin.x) > 1 || abs(frame.origin.y - stageRect.origin.y) > 1 {
+            setFrame(stageRect, display: true, animate: false)
         }
+
         miniWave.state = state
         if state != "dictating" { meter(0) }
 
         let clean = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let display = clean.isEmpty ? "聆听中…" : clean
-        let hideCancel = state == "pasted" || state == "error" || state == "idle"
-        let cancelChanged = barCancel.isHidden != hideCancel
-        barCancel.isHidden = hideCancel
-        barLabel.stringValue = display
-        barLabel.textColor = muted ? NSColor.white.withAlphaComponent(0.72) : .white
-        barLabel.toolTip = display
-
-        if let glass = contentView {
-            glass.layer?.cornerRadius = Self.barHeight / 2
-            let border: NSColor
-            switch state {
-            case "preparing": border = NSColor.systemOrange.withAlphaComponent(0.42)
-            case "transcribing", "polishing": border = NSColor.systemPurple.withAlphaComponent(0.42)
-            case "pasted": border = NSColor.systemMint.withAlphaComponent(0.46)
-            case "error": border = NSColor.systemPink.withAlphaComponent(0.46)
-            default: border = NSColor.white.withAlphaComponent(0.18)
-            }
-            glass.layer?.borderColor = border.cgColor
+        let display = clean.isEmpty ? (state == "preparing" ? "启动中…" : "请说话…") : clean
+        barHideCancel = state == "pasted" || state == "error" || state == "idle"
+        barCancel.isHidden = barHideCancel
+        if display != lastBarDisplay {
+            lastBarDisplay = display
+            barLabel.stringValue = display
+            barLabel.toolTip = display
         }
 
-        let activeScreen = barScreen ?? NSScreen.main ?? NSScreen.screens.first
-        if barScreen == nil { barScreen = activeScreen }
-        guard let visible = activeScreen?.visibleFrame else { return }
+        let border: NSColor
+        let borderW: CGFloat
+        let wash: NSColor
+        let textColor: NSColor
+        switch state {
+        case "preparing":
+            border = NSColor.systemOrange.withAlphaComponent(0.65)
+            borderW = 1.25
+            wash = NSColor.systemOrange.withAlphaComponent(0.11)
+            textColor = NSColor.systemOrange.blended(withFraction: 0.45, of: .white) ?? NSColor.white.withAlphaComponent(0.75)
+        case "dictating":
+            border = NSColor.systemMint.withAlphaComponent(0.78)
+            borderW = 1.5
+            wash = NSColor.systemMint.withAlphaComponent(0.10)
+            textColor = muted ? NSColor.systemMint.blended(withFraction: 0.65, of: .white) ?? .white : .white
+        case "transcribing", "polishing":
+            border = NSColor.systemPurple.withAlphaComponent(0.68)
+            borderW = 1.4
+            wash = NSColor.systemPurple.withAlphaComponent(0.11)
+            textColor = NSColor.white.withAlphaComponent(0.92)
+        case "pasted":
+            border = NSColor.systemMint.withAlphaComponent(0.88)
+            borderW = 1.5
+            wash = NSColor.systemMint.withAlphaComponent(0.15)
+            textColor = .white
+        case "error":
+            border = NSColor.systemPink.withAlphaComponent(0.82)
+            borderW = 1.5
+            wash = NSColor.systemPink.withAlphaComponent(0.14)
+            textColor = .white
+        default:
+            border = NSColor.white.withAlphaComponent(0.2)
+            borderW = 1.0
+            wash = .clear
+            textColor = NSColor.white.withAlphaComponent(0.75)
+        }
+        barLabel.textColor = textColor
+        barGlass.layer?.borderColor = border.cgColor
+        barGlass.layer?.borderWidth = borderW
+        barTint.layer?.backgroundColor = wash.cgColor
 
-        let rightInset: CGFloat = hideCancel ? 14 : 32
+        let rightInset: CGFloat = barHideCancel ? 14 : 32
         let font = barLabel.font ?? NSFont.systemFont(ofSize: 13, weight: .medium)
-        let textWidth = ceil((display as NSString).size(withAttributes: [.font: font]).width) + 6
-        let maxWidth = min(Self.barMaxWidthCap, max(360, floor(visible.width * 0.56)))
+        let textWidth = ceil((display as NSString).size(withAttributes: [.font: font]).width) + 8
         let rawWidth = min(maxWidth, max(Self.barMinWidth, Self.barTextX + textWidth + rightInset))
 
-        // Avoid tiny 1-char shrink jitters during live dictating; allow smooth growth and state-change resize.
-        let targetWidth: CGFloat
-        if !entering && isVisible && state == "dictating" && rawWidth < frame.width && frame.width - rawWidth < 18 {
-            targetWidth = frame.width
+        // Prevent minor 1-char ASR self-revisions from shrinking the pill during live dictating.
+        if !entering && isVisible && state == "dictating" && rawWidth < targetBarWidth && targetBarWidth - rawWidth < 24 {
+            // Keep smooth monotonic growth during streaming.
         } else {
-            targetWidth = rawWidth
+            targetBarWidth = rawWidth
         }
-
-        let targetRect = NSRect(
-            x: round(visible.midX - targetWidth / 2),
-            y: round(visible.maxY - Self.barHeight - Self.barTopMargin),
-            width: targetWidth,
-            height: Self.barHeight
-        )
+        targetBarHeight = state == "preparing" ? Self.barPreparingHeight : Self.barActiveHeight
 
         if entering || !isVisible {
-            setFrame(targetRect, display: true, animate: false)
-            bar.frame = NSRect(origin: .zero, size: targetRect.size)
-            barLabel.frame = NSRect(x: Self.barTextX, y: 8, width: max(20, targetRect.width - Self.barTextX - rightInset), height: 18)
-            barCancel.frame = NSRect(x: targetRect.width - 26, y: 8, width: 18, height: 18)
-            invalidateShadow()
-            return
-        }
-
-        if cancelChanged {
-            barLabel.frame = NSRect(x: Self.barTextX, y: 8, width: max(20, bar.bounds.width - Self.barTextX - rightInset), height: 18)
-        }
-        if abs(targetRect.width - frame.width) > 1 || abs(targetRect.origin.x - frame.origin.x) > 1 || abs(targetRect.origin.y - frame.origin.y) > 1 {
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.14
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                ctx.allowsImplicitAnimation = true
-                animator().setFrame(targetRect, display: true)
-            }, completionHandler: { [weak self] in
-                Task { @MainActor in self?.invalidateShadow() }
-            })
+            currentBarWidth = targetBarWidth
+            currentBarHeight = targetBarHeight
+            layoutBarPill()
         }
     }
 

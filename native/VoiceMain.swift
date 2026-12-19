@@ -219,10 +219,10 @@ import IOKit.hidsystem
         let barContent: (String, Bool)
         switch effective {
         case "preparing":
-            barContent = (dictationHasSelection ? "选中改写 · 准备中…" : "准备中…", true)
+            barContent = (dictationHasSelection ? "选中改写 · 启动中…" : "启动中…", true)
         case "dictating":
             barContent = !livePartial.isEmpty ? (livePartial, false)
-                : (dictationHasSelection ? "选中改写 · 聆听中…" : "聆听中…", true)
+                : (dictationHasSelection ? "选中改写 · 请说话…" : "请说话…", true)
         case "transcribing":
             barContent = !livePartial.isEmpty ? (livePartial, false) : ("识别中…", true)
         case "polishing":
