@@ -1,25 +1,28 @@
 {
   "name": "@local/dsh-voice-enhance",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "description": "Global voice input, speech recognition and floating macOS approvals for DeepSeek Harness sessions.",
+  "description": "DSH-Saylo (声落) — Local streaming voice input method with Rust 32ms denoising, owner voiceprint, Hold-to-Direct, and Quick History Picker for macOS & DeepSeek Harness.",
   "license": "MIT",
-  "repository": "https://github.com/baitouwuya/dsh-voice-enhance.git",
-  "homepage": "https://github.com/baitouwuya/dsh-voice-enhance#readme",
+  "repository": "https://github.com/baitouwuya/dsh-saylo.git",
+  "homepage": "https://github.com/baitouwuya/dsh-saylo#readme",
   "bugs": {
-    "url": "https://github.com/baitouwuya/dsh-voice-enhance/issues"
+    "url": "https://github.com/baitouwuya/dsh-saylo/issues"
   },
   "keywords": [
+    "dsh-saylo",
+    "saylo",
     "deepseek-harness",
     "dsh",
     "macos",
-    "voice",
+    "voice-ime",
     "mlx",
-    "qwen3-asr"
+    "qwen3-asr",
+    "rust"
   ],
   "meta": {
-    "title": "Voice Enhance",
-    "description": "Push-to-talk and live approvals for all DeepSeek Harness sessions."
+    "title": "DSH-Saylo · 声落",
+    "description": "话音刚落，字已上屏 — 本地实时流式语音输入法（Rust 32ms 降噪 + 机主声纹 + 长按指令润色 + 历史快贴）。"
   },
   "exports": {
     ".": "./lib/service.js",

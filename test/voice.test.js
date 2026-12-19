@@ -4,7 +4,7 @@ import { createVoice } from '../lib/voice.js'
 
 function fixture(approvals) {
   const settings = { enabled: true, autoSendVoice: true, sttProvider: 'sensevoice-local' }
-  const agent = { status: 'idle' }, listeners = {}, calls = [], sent = []
+  const agent = { status: 'idle' }, listeners = {}, calls = [], sent = [], emitted = []
   const provider = { id: 'sensevoice-local', preparation: { phase: 'standby' } }
   const result = Promise.withResolvers()
   const speechController = {
@@ -17,8 +17,8 @@ function fixture(approvals) {
     send: (...args) => { sent.push(args); agent.status = 'running' },
     stop: () => { agent.status = 'idle' },
   }
-  const v = createVoice({ speechController, on: (k, fn) => { listeners[k] = fn } }, sessions, () => settings, approvals)
-  return { v, agent, settings, provider, speechController, sessions, listeners, calls, sent, result }
+  const v = createVoice({ speechController, on: (k, fn) => { listeners[k] = fn }, emit: (k, data) => { emitted.push([k, data]) } }, sessions, () => settings, approvals)
+  return { v, agent, settings, provider, speechController, sessions, listeners, calls, sent, result, emitted }
 }
 
 test('local-only readiness, PCM WAV header, release dispatch, timestamps and executing state', async () => {
@@ -240,4 +240,23 @@ test('an intervening approval cancels dictation paste, and agent holds require a
   assert.throws(() => f.v.begin(undefined, 'agent'), /already active/)
   f.v.discard(id)
   assert.deepEqual(f.sent, [])
+})
+
+test('submitDirectiveAudio cancels silent holds when cancelEmptyDirective is true, or falls back when false', async () => {
+  const f1 = fixture()
+  f1.settings.cancelEmptyDirective = true
+  const id1 = f1.v.begin(undefined, 'dictation')
+  f1.result.resolve({ text: '   ' })
+  await f1.v.submitDirectiveAudio(id1, Buffer.alloc(6400))
+  assert.deepEqual(f1.emitted, [['voice-enhance/directive', { captureId: id1, text: '', cancelled: true }]])
+  assert.equal(f1.v.liveStatus().state, 'idle')
+
+  const f2 = fixture()
+  f2.settings.cancelEmptyDirective = false
+  const id2 = f2.v.begin(undefined, 'dictation')
+  f2.result.resolve({ text: '   ' })
+  await f2.v.submitDirectiveAudio(id2, Buffer.alloc(6400))
+  assert.deepEqual(f2.emitted, [['voice-enhance/directive', { captureId: id2, text: '', cancelled: false }]])
+  assert.equal(f2.v.liveStatus().state, 'dictating')
+  f2.v.discard(id2)
 })

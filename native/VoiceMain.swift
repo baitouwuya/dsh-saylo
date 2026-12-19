@@ -8,6 +8,7 @@ import IOKit.hidsystem
     private var keyTap: CFMachPort?
     private var hotkey = "off", secondary = "off", secondaryAction = "agent", inputMode = "dictation", triggerMode = "hold", secondaryTriggerMode = "hold"
     private var holdDirective = true
+    private var cancelEmptyDirective = true
     private var historyHotkey = "option+h"
     private var toggleLatched = false
     private var releasing = false
@@ -140,6 +141,7 @@ import IOKit.hidsystem
             screenContext = msg["screenContext"] as? Bool == true
             sound.enabled = msg["soundCues"] as? Bool ?? true
             holdDirective = msg["holdDirective"] as? Bool ?? true
+            cancelEmptyDirective = msg["cancelEmptyDirective"] as? Bool ?? true
             let nextHistoryKey = enabled ? msg["historyHotkey"] as? String ?? "option+h" : "off"
             let aec = msg["hardwareAec"] as? Bool ?? false
             capture.setHardwareAec(aec)
@@ -156,7 +158,7 @@ import IOKit.hidsystem
             send(["type": "settings_applied", "micWarmMode": warmMode, "pttHotkey": hotkey, "triggerMode": triggerMode,
                   "secondaryHotkey": secondary, "secondaryTriggerMode": secondaryTriggerMode, "secondaryAction": secondaryAction,
                   "inputMode": inputMode, "screenContext": screenContext, "soundCues": sound.enabled, "hardwareAec": aec,
-                  "holdDirective": holdDirective, "historyHotkey": historyHotkey])
+                  "holdDirective": holdDirective, "cancelEmptyDirective": cancelEmptyDirective, "historyHotkey": historyHotkey])
         case "history_items":
             if let raw = msg["items"] as? [[String: Any]] {
                 let fmt = DateFormatter()
@@ -171,6 +173,11 @@ import IOKit.hidsystem
             }
         case "directive_ready":
             guard source != nil || isActive(state) else { return }
+            if msg["cancelled"] as? Bool == true {
+                sound.play(.cancel)
+                cancel("empty_directive", notify: false)
+                return
+            }
             let text = (msg["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             directiveText = text
             directivePhase = text.isEmpty ? .none : .active
@@ -625,6 +632,30 @@ import IOKit.hidsystem
         }
     }
 
+    private static func hasSpeechEnergy(_ pcm: Data) -> Bool {
+        // Check 32ms (512-sample) frames for minimal voice energy so silent long-presses cancel in 0ms.
+        let count = pcm.count / 2
+        guard count >= 3200 else { return false }
+        var maxRms = 0.0
+        pcm.withUnsafeBytes { raw in
+            guard let ptr = raw.bindMemory(to: Int16.self).baseAddress else { return }
+            let step = 512
+            var i = 0
+            while i < count {
+                let end = min(count, i + step)
+                var sum = 0.0
+                for j in i..<end {
+                    let v = Double(ptr[j]) / 32768.0
+                    sum += v * v
+                }
+                let rms = sqrt(sum / Double(end - i))
+                if rms > maxRms { maxRms = rms }
+                i = end
+            }
+        }
+        return maxRms >= 0.008
+    }
+
     private func handleTriggerUp(_ key: String) {
         guard source == key else { return }
         if directivePhase == .pending {
@@ -636,6 +667,11 @@ import IOKit.hidsystem
             directiveTimer = nil
             let dirPcm = capture.splitDirective()
             capture.suppressChunks = false
+            if cancelEmptyDirective && !Self.hasSpeechEnergy(dirPcm) {
+                sound.play(.cancel)
+                cancel("empty_directive")
+                return
+            }
             toggleLatched = true
             livePartial = ""
             if dirPcm.count >= 6_400 {

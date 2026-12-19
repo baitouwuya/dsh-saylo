@@ -84,7 +84,7 @@ test('manifest, bilingual main/sidebar pairing, main-view pinning and disposal',
   assert.equal(row.options.order, 12)
   assert.equal(row.options.id, f.slots.main.options.key)
   assert.equal(row.component({ size: 16 }).type, 'svg')
-  assert.equal(row.options.label(), '语音强化'); f.english(); assert.equal(row.options.label(), 'Voice Enhance')
+  assert.equal(row.options.label(), '声落'); f.english(); assert.equal(row.options.label(), 'Saylo')
   f.select('desk'); f.select('next')
   assert.deepEqual(f.calls, [{ action: 'pin', sessionId: 'desk' }, { action: 'pin', sessionId: 'next' }])
   assert.match(f.style().textContent, /--dsw-alias/)

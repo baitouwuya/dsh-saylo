@@ -42,7 +42,7 @@ private final class HistoryRowView: NSView {
 // Non-activating floating macOS Quick History Picker: never steals cursor focus from the user's app.
 @MainActor final class VoiceHistoryPanel: NSPanel {
     private let glass = NSVisualEffectView(frame: .zero)
-    private let headerTitle = NSTextField(labelWithString: "语音历史快贴")
+    private let headerTitle = NSTextField(labelWithString: "声落 · 历史快贴")
     private let headerHint = NSTextField(labelWithString: "1–9 / ↵ 粘贴 · Esc 关闭")
     private let listContainer = NSView(frame: .zero)
     private let emptyLabel = NSTextField(labelWithString: "暂无语音历史 · 按 F5 开始输入")
