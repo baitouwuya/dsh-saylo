@@ -226,7 +226,7 @@ test('coding session events feed local hotwords and correction without CUA or cr
   ctx.emit('session/event', agent, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Check pnpm' }] } } })
   ctx.emit('session/event', other, { type: 'user/message', data: { content: 'Unrelated' } })
   const context = corrector.contextFor(agent)
-  assert.equal(buildContextPrompt(context, QWEN_PROVIDER_ID), 'Session: Vite migration; User: Use Vitest; Assistant: Check pnpm')
+  assert.equal(buildContextPrompt(context, QWEN_PROVIDER_ID), 'Session: Vite migration')
   assert.equal(buildContextPrompt(context, CUSTOM_PROVIDER_ID), '')
   assert.equal(await corrector.correct(agent, 'Run V test'), 'Run Vitest')
   assert.deepEqual(payload, { raw: 'Run V test', ...context })

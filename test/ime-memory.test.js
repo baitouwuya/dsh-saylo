@@ -115,7 +115,8 @@ test('dictate and buildContextPrompt inject adaptive memory into both Qwen3-ASR 
   }
   const prompt = buildContextPrompt(recognitionContext({ appName: 'Zed', windowTitle: 'main.rs', screenLines: [] }, {}, memory), QWEN_PROVIDER_ID)
   assert.match(prompt, /Terms: Qwen3-ASR, DeepSeek, VoiceCapture/)
-  assert.match(prompt, /User: 刚才我们看了 Qwen3-ASR 的延迟/)
+  // Full previous sentences must NEVER enter ASR context (prevents pause regurgitation).
+  assert.doesNotMatch(prompt, /刚才我们看了/)
 
   let capturedPayload
   const ctx = {

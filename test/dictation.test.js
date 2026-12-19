@@ -94,10 +94,11 @@ test('AX secure fields strip selection, neighboring text and OCR before both STT
     assert.doesNotMatch(JSON.stringify(ctx.calls), /secret/)
   }
   for (const provider of [QWEN_PROVIDER_ID, CUSTOM_PROVIDER_ID]) {
-    const session = { recentUser: ['session-only'] }
+    const session = { session: 'session-only', recentUser: ['prior-sentence-must-not-echo'] }
     const prompt = buildContextPrompt(recognitionContext(privateContext(live), session), provider)
     for (const word of ['Zed', 'Demo', 'secretOne', 'secretTwo', 'secretThree']) assert.ok(prompt.includes(word))
     assert.equal(prompt.includes('session-only'), provider === QWEN_PROVIDER_ID)
+    assert.equal(prompt.includes('prior-sentence-must-not-echo'), false)
   }
   assert.deepEqual(privateContext(live, false).screenLines, [])
   assert.deepEqual(privateContext({ ...live, isDshFrontmost: true }).screenLines, [])
