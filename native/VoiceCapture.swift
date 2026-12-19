@@ -99,6 +99,35 @@ private final class ReadyLatch: @unchecked Sendable {
     }
 }
 
+final class SoftAGC: @unchecked Sendable {
+    private var gain: Double = 2.4
+    func process(_ ptr: UnsafeMutablePointer<Int16>, count: Int) -> CGFloat {
+        guard count > 0 else { return 0 }
+        var sum = 0.0
+        for i in 0..<count {
+            let x = Double(ptr[i]) / 32768.0
+            sum += x * x
+        }
+        let rawRms = sqrt(sum / Double(count))
+        // Gently normalize quiet raw MacBook mics (when hardware VoiceProcessingIO AGC is off)
+        // toward ~0.12 RMS so GTCRN, Silero VAD, and CAM++ receive full-bodied speech without distortion.
+        if rawRms > 0.004 {
+            let target = min(4.8, max(1.0, 0.12 / rawRms))
+            let alpha = target < gain ? 0.35 : 0.08
+            gain += (target - gain) * alpha
+        }
+        var outSum = 0.0
+        for i in 0..<count {
+            let scaled = (Double(ptr[i]) / 32768.0) * gain
+            // Smooth soft-clipper prevents harsh digital clipping on sudden plosives.
+            let y = abs(scaled) > 0.85 ? tanh(scaled) : scaled
+            outSum += y * y
+            ptr[i] = Int16(max(-32767.0, min(32767.0, y * 32767.0)))
+        }
+        return min(1, sqrt(outSum / Double(count)) * 5.2)
+    }
+}
+
 @MainActor final class VoiceCapture {
     private static let audioQueue = DispatchQueue(label: "dsh.voice.audio", qos: .userInteractive)
     private var engine: AVAudioEngine?
@@ -220,10 +249,11 @@ private final class ReadyLatch: @unchecked Sendable {
             // VoiceProcessingIO on Apple Silicon exposes a multi-channel bus (e.g. 9 ch) where
             // channel 0 is the hardware AEC-processed voice signal; isolate channel 0 cleanly.
             if format.channelCount > 1 { converter.channelMap = [0] }
+            let agc = useAec ? nil : SoftAGC()
             do {
                 try input.installAudioTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] block, _ in
                     do {
-                        try Self.convert(AVAudioPCMBuffer(copying: block), converter, sink)
+                        try Self.convert(AVAudioPCMBuffer(copying: block), converter, sink, agc: agc)
                         if latch.trip() {
                             DispatchQueue.main.async { [weak self] in
                                 guard let self, self.engineEpoch == epoch else { return }
@@ -275,7 +305,7 @@ private final class ReadyLatch: @unchecked Sendable {
         }
     }
 
-    nonisolated private static func convert(_ input: AVAudioPCMBuffer, _ converter: AVAudioConverter, _ sink: VoicePCM) throws {
+    nonisolated private static func convert(_ input: AVAudioPCMBuffer, _ converter: AVAudioConverter, _ sink: VoicePCM, agc: SoftAGC? = nil) throws {
         let frames = ceil(Double(input.frameLength) * 16000 / input.format.sampleRate)
         guard let out = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: AVAudioFrameCount(frames) + 32)
         else { throw NSError(domain: "PCM allocation", code: 1) }
@@ -291,9 +321,15 @@ private final class ReadyLatch: @unchecked Sendable {
         }
         let count = Int(out.frameLength)
         guard count > 0 else { return }
-        var sum = 0.0
-        for i in 0..<count { let x = Double(ptr[i]) / 32768; sum += x * x }
-        sink.append(Data(bytes: ptr, count: count * 2), level: min(1, sqrt(sum / Double(count)) * 6))
+        let level: CGFloat
+        if let agc {
+            level = agc.process(ptr, count: count)
+        } else {
+            var sum = 0.0
+            for i in 0..<count { let x = Double(ptr[i]) / 32768; sum += x * x }
+            level = min(1, sqrt(sum / Double(count)) * 6)
+        }
+        sink.append(Data(bytes: ptr, count: count * 2), level: level)
     }
 
     func splitDirective() -> Data {

@@ -125,10 +125,14 @@ impl Segments {
             }
             let embedding = speaker.context("CAM++ unavailable")?.embedding(samples)?;
             let score = owner.score(&embedding);
+            let owner_already_verified = self.kept > 0;
             self.best = Some(self.best.map_or(score, |best| best.max(score)));
-            // Same short-command grace and 120 ms boundary pads as audio_filter.py.
-            let threshold = if samples.len() < 12_800 {
-                (self.threshold - 0.06).max(0.25)
+            // Short-word grace (<1.0s) plus turn-level owner hysteresis: once the owner is already
+            // verified in this hold, softer/faster continuation clauses must not be amputated mid-sentence.
+            let threshold = if owner_already_verified {
+                (self.threshold - 0.14).max(0.22)
+            } else if samples.len() < 16_000 {
+                (self.threshold - 0.10).max(0.24)
             } else {
                 self.threshold
             };
