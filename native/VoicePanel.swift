@@ -179,6 +179,7 @@ private final class CapsuleLabel: NSTextField {
         titleLine.stringValue = ["idle": "就绪 · Ready", "listening": "聆听中 · Listening", "transcribing": "转写中 · Decoding",
                                  "dictating": "语音输入 · Dictating", "polishing": "智能润色 · Polishing", "pasted": "已上屏 · Pasted",
                                  "executing": "执行中 · Running", "steering": "纠偏中 · Steering", "error": "出错 · Error"][state] ?? state
+        hintLine.lineBreakMode = (state == "dictating" || state == "listening") ? .byTruncatingHead : .byTruncatingTail
         hintLine.stringValue = hint
         hintLine.frame.size.width = stop.isHidden ? 168 : 136
         hintLine.toolTip = hint

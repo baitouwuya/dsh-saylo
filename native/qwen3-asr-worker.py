@@ -44,11 +44,13 @@ def main() -> None:
 
     session = None
     loaded_model: str | None = None
+    streams: dict[str, object] = {}
 
     def ensure_session(model_id: str) -> tuple[Session, float]:
         nonlocal session, loaded_model
         if session is not None and loaded_model == model_id:
             return session, 0.0
+        streams.clear()
         session = None
         loaded_model = None
         try:
@@ -59,6 +61,14 @@ def main() -> None:
         session = Session(model_id)
         loaded_model = model_id
         return session, (time.perf_counter() - t0)
+
+    def decode_pcm16(pcm_b64: str) -> np.ndarray:
+        raw = base64.b64decode(pcm_b64)
+        if len(raw) % 2 != 0:
+            raw = raw[:-1]
+        if not raw:
+            return np.zeros(0, dtype=np.float32)
+        return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
     emit({"type": "ready", "pid": os.getpid()})
 
@@ -77,6 +87,7 @@ def main() -> None:
                 emit({"id": req_id, "ok": True})
                 break
             elif cmd == "unload":
+                streams.clear()
                 session = None
                 loaded_model = None
                 try:
@@ -84,6 +95,66 @@ def main() -> None:
                 except Exception:
                     pass
                 emit({"id": req_id, "ok": True, "unloaded": True})
+            elif cmd == "stream_start":
+                stream_id = str(msg.get("streamId") or "").strip()
+                if not stream_id:
+                    raise ValueError("Missing streamId")
+                model_id = str(msg.get("model") or "mlx-community/Qwen3-ASR-1.7B-8bit").strip()
+                context = str(msg.get("context") or "").strip()[:300]
+                language = msg.get("language")
+                if not language or language == "auto":
+                    language = None
+                chunk_sec = float(msg.get("chunkSizeSec") or 1.0)
+                s, load_sec = ensure_session(model_id)
+                streams.clear()
+                streams[stream_id] = s.init_streaming(
+                    context=context,
+                    chunk_size_sec=chunk_sec,
+                    unfixed_chunk_num=1,
+                    finalization_mode="accuracy",
+                    language=language,
+                )
+                emit({"id": req_id, "ok": True, "streamId": stream_id, "loadSeconds": round(load_sec, 3)})
+            elif cmd == "stream_chunk":
+                stream_id = str(msg.get("streamId") or "").strip()
+                state = streams.get(stream_id)
+                if state is None or session is None:
+                    raise ValueError("Unknown or expired streamId")
+                pcm_b64 = msg.get("pcmBase64")
+                pcm = decode_pcm16(pcm_b64) if isinstance(pcm_b64, str) and pcm_b64 else np.zeros(0, dtype=np.float32)
+                t0 = time.perf_counter()
+                if pcm.size > 0:
+                    state = session.feed_audio(pcm, state)
+                    streams[stream_id] = state
+                emit({
+                    "id": req_id,
+                    "ok": True,
+                    "text": str(getattr(state, "text", "") or "").strip(),
+                    "stableText": str(getattr(state, "stable_text", "") or "").strip(),
+                    "inferenceSeconds": round(time.perf_counter() - t0, 3),
+                })
+            elif cmd == "stream_finish":
+                stream_id = str(msg.get("streamId") or "").strip()
+                state = streams.pop(stream_id, None)
+                if state is None or session is None:
+                    raise ValueError("Unknown or expired streamId")
+                pcm_b64 = msg.get("pcmBase64")
+                pcm = decode_pcm16(pcm_b64) if isinstance(pcm_b64, str) and pcm_b64 else np.zeros(0, dtype=np.float32)
+                t0 = time.perf_counter()
+                if pcm.size > 0:
+                    state = session.feed_audio(pcm, state)
+                state = session.finish_streaming(state)
+                emit({
+                    "id": req_id,
+                    "ok": True,
+                    "text": str(getattr(state, "text", "") or "").strip(),
+                    "inferenceSeconds": round(time.perf_counter() - t0, 3),
+                    "model": loaded_model,
+                })
+            elif cmd == "stream_cancel":
+                stream_id = str(msg.get("streamId") or "").strip()
+                streams.pop(stream_id, None)
+                emit({"id": req_id, "ok": True})
             elif cmd == "warmup":
                 model_id = str(msg.get("model") or "mlx-community/Qwen3-ASR-1.7B-8bit").strip()
                 _, load_sec = ensure_session(model_id)

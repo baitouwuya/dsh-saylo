@@ -185,3 +185,53 @@ test('createVoice routes qwen3-asr-local and custom-openai-stt with live context
     assert.equal(calls.at(-1).context, 'Apps: Mail; Window: Draft; UI: documentId, WidgetBridge, ScreenKit')
   }
 })
+
+test('qwen3-asr-local streams partial transcripts during speech and finishes via stream_finish before polishing', async () => {
+  const sent = [], partials = [], pasted = []
+  const fakeSpawn = () => {
+    const child = new EventEmitter()
+    child.stdin = new PassThrough()
+    child.stdout = new PassThrough()
+    child.stderr = new PassThrough()
+    child.killed = false
+    child.kill = () => { child.killed = true; child.emit('exit', 0, null) }
+    queueMicrotask(() => child.stdout.write('{"type":"ready","pid":456}\n'))
+    let buf = ''
+    child.stdin.on('data', chunk => {
+      buf += chunk.toString('utf8')
+      let idx
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const msg = JSON.parse(buf.slice(0, idx))
+        buf = buf.slice(idx + 1)
+        sent.push(msg)
+        if (msg.cmd === 'stream_start') child.stdout.write(JSON.stringify({ id: msg.id, ok: true, streamId: msg.streamId }) + '\n')
+        else if (msg.cmd === 'stream_chunk') child.stdout.write(JSON.stringify({ id: msg.id, ok: true, text: '明天三点不对' }) + '\n')
+        else if (msg.cmd === 'stream_finish') child.stdout.write(JSON.stringify({ id: msg.id, ok: true, text: '明天三点不对四点开会', inferenceSeconds: 0.14 }) + '\n')
+        else if (msg.cmd === 'quit') { child.stdout.write(JSON.stringify({ id: msg.id, ok: true }) + '\n'); child.emit('exit', 0, null) }
+      }
+    })
+    return child
+  }
+  const stt = createSttProviders({}, () => ({ ...defaults, sttProvider: QWEN_PROVIDER_ID }), {
+    pythonPath: process.execPath, workerPath: import.meta.filename, spawnImpl: fakeSpawn, idleUnloadMs: 0,
+  })
+  const ctx = {
+    on() {},
+    emit(event, payload) { if (event === 'voice-enhance/partial') partials.push(payload) },
+    get() {},
+    speechController: { catalog: () => ({ providers: [], selection: {} }) },
+  }
+  const sessions = { current: () => undefined, target: () => undefined, async send() {}, stop() {} }
+  const voice = createVoice(ctx, sessions, () => ({ ...defaults, inputMode: 'dictation', sttProvider: QWEN_PROVIDER_ID, dictationPolish: false }), undefined, undefined, stt)
+
+  const id = voice.begin()
+  const live = { appName: 'Feishu', pid: 42, isDshFrontmost: false, isEditableText: true }
+  voice.pushChunk(id, Buffer.alloc(19200), live)
+  await new Promise(r => setTimeout(r, 30))
+  assert.deepEqual(partials, [{ captureId: id, text: '明天三点不对' }])
+
+  await voice.submitAudioBuffer(id, Buffer.alloc(24000), 'pcm', live, (text, pid) => pasted.push({ text, pid }), Buffer.alloc(4800))
+  assert.deepEqual(sent.map(m => m.cmd), ['stream_start', 'stream_chunk', 'stream_finish'])
+  assert.deepEqual(pasted, [{ text: '明天三点不对四点开会', pid: 42 }])
+  await stt.dispose()
+})

@@ -9,6 +9,7 @@ final class VoicePCM: @unchecked Sendable {
     private var head = 0, used = 0
     private var recording: Data?
     private var prefixBytes = 0
+    private var sentCursor = 0
     private var rms: CGFloat = 0
     static let historyBytes = 12_800
 
@@ -32,6 +33,7 @@ final class VoicePCM: @unchecked Sendable {
     }
     func begin(preRoll: Bool = true) {
         lock.withLock {
+            sentCursor = 0
             if !preRoll { prefixBytes = 0; recording = Data(); return }
             let start = (head - used + Self.historyBytes) % Self.historyBytes
             let first = min(used, Self.historyBytes - start)
@@ -41,18 +43,34 @@ final class VoicePCM: @unchecked Sendable {
             recording = prefix
         }
     }
+    func drainChunk(minBytes: Int = 19_200) -> Data? {
+        lock.withLock {
+            guard let recording else { return nil }
+            let avail = (recording.count - sentCursor) & ~1
+            guard avail >= minBytes else { return nil }
+            let end = sentCursor + avail
+            let chunk = Data(recording[sentCursor..<end])
+            sentCursor = end
+            return chunk
+        }
+    }
     func acceptsRelease(held: TimeInterval) -> Bool {
         lock.withLock { held >= 0.220 && (recording?.count ?? 0) - prefixBytes >= 7_000 }
     }
-    func finish() -> Data {
+    func finishWithTail() -> (full: Data, tail: Data) {
         lock.withLock {
-            defer { recording = nil; prefixBytes = 0 }
-            return recording ?? Data()
+            defer { recording = nil; prefixBytes = 0; sentCursor = 0 }
+            let full = recording ?? Data()
+            let tail = sentCursor < full.count ? Data(full[sentCursor..<full.count]) : Data()
+            return (full, tail)
         }
+    }
+    func finish() -> Data {
+        finishWithTail().full
     }
     func discard() {
         lock.withLock {
-            recording = nil; prefixBytes = 0
+            recording = nil; prefixBytes = 0; sentCursor = 0
             head = 0; used = 0
         }
     }
@@ -72,6 +90,7 @@ final class VoicePCM: @unchecked Sendable {
     private var tail: Task<Void, Never>?
     private var keepWarm = false
     var onLevel: (CGFloat) -> Void = { _ in }
+    var onChunk: (Data) -> Void = { _ in }
     var onError: (String, String) -> Void = { _, _ in }
     var onLimit: () -> Void = {}
 
@@ -101,7 +120,12 @@ final class VoicePCM: @unchecked Sendable {
             MainActor.assumeIsolated {
                 guard let self, let press = self.press else { return }
                 if ProcessInfo.processInfo.systemUptime - press >= 60 { self.onLimit() }
-                else { self.onLevel(self.samples.level) }
+                else {
+                    self.onLevel(self.samples.level)
+                    if self.tail == nil, let chunk = self.samples.drainChunk(minBytes: 19_200) {
+                        self.onChunk(chunk)
+                    }
+                }
             }
         }
         timer = clock
@@ -223,7 +247,7 @@ final class VoicePCM: @unchecked Sendable {
         sink.append(Data(bytes: ptr, count: count * 2), level: min(1, sqrt(sum / Double(count)) * 6))
     }
 
-    func release(_ callback: @escaping (Data?) -> Void) {
+    func release(_ callback: @escaping ((full: Data, tail: Data)?) -> Void) {
         guard tail == nil, let press else { return }
         guard samples.acceptsRelease(held: ProcessInfo.processInfo.systemUptime - press) else {
             cancel()
@@ -232,9 +256,9 @@ final class VoicePCM: @unchecked Sendable {
         }
         tail = Task {
             do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
-            let bytes = samples.finish()
+            let result = samples.finishWithTail()
             endHold()
-            callback(bytes)
+            callback(result)
         }
     }
     private func endHold() {

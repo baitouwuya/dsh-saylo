@@ -23,7 +23,7 @@ import IOKit.hidsystem
             if noKeys { monitor() }
         }
     }
-    private var state = "idle", transcript = "", problem = ""
+    private var state = "idle", transcript = "", problem = "", livePartial = ""
     private var approval: VoiceApproval?
     private var voiceApproval = true
     private var feedback: String?
@@ -46,6 +46,12 @@ import IOKit.hidsystem
     private func start() {
         capture.onError = { [weak self] code, message in self?.fail(code, message) }
         capture.onLevel = { [weak self] value in self?.panel.meter(value) }
+        capture.onChunk = { [weak self] chunk in
+            guard let self, self.source != nil, self.approval == nil else { return }
+            var event: [String: Any] = ["type": "ptt_chunk", "pcmBase64": chunk.base64EncodedString(), "sampleRate": 16000]
+            if let ctx = self.context?.value.message { event["context"] = ctx }
+            self.send(event)
+        }
         capture.onLimit = { [weak self] in self?.cancel("time_limit") }
         send(["type": "ready", "pid": ProcessInfo.processInfo.processIdentifier,
               "accessibility": AXIsProcessTrusted(), "micStatus": VoiceCapture.micStatus])
@@ -136,12 +142,17 @@ import IOKit.hidsystem
                 MainActor.assumeIsolated { self?.feedback = nil; self?.render(immediateHide: true) }
             }
             render()
+        case "partial_transcript":
+            guard source != nil else { return }
+            livePartial = (msg["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            render()
         case "status":
             let prevState = state
             let prevTranscript = transcript
             state = msg["state"] as? String ?? "idle"
             problem = msg["error"] as? String ?? ""
             transcript = msg["lastTranscript"] as? String ?? ""
+            if source == nil { livePartial = "" }
             if isActive(prevState) && !isActive(state) { startCooldown() }
             refreshWarmth()
             if noKeys && isActive(prevState) != isActive(state) { monitor() }
@@ -163,7 +174,9 @@ import IOKit.hidsystem
         guard NSScreen.main != nil else { return }
         let key = ["right_option": "右 ⌥", "option+space": "⌥ Space", "f5": "F5"][hotkey] ?? "光球"
         let activeHint: String
-        if source != nil && toggleLatched {
+        if source != nil && !livePartial.isEmpty {
+            activeHint = livePartial
+        } else if source != nil && toggleLatched {
             activeHint = "再按 \(key) 结束并输入 · Esc 取消"
         } else if !problem.isEmpty {
             activeHint = problem
@@ -243,6 +256,7 @@ import IOKit.hidsystem
         guard enabled, NSScreen.main != nil, source == nil, !["listening", "dictating", "transcribing", "polishing"].contains(state) else { return }
         if approval != nil && !voiceApproval { return }
         source = from
+        livePartial = ""
         intent = from == secondary ? secondaryAction : inputMode == "smart" ? "auto" : inputMode
         if approval == nil {
             context = VoiceContext(screenContext: screenContext) { [weak self] in self?.render() }
@@ -261,15 +275,17 @@ import IOKit.hidsystem
         guard source == from else { return }
         toggleLatched = false
         startCooldown()
-        capture.release { [weak self] data in
+        capture.release { [weak self] result in
             guard let self else { return }
             source = nil
+            livePartial = ""
             let snapshot = context?.value.message
             context = nil
-            if let data {
+            if let result {
                 state = "transcribing"
-                var event: [String: Any] = ["type": "ptt_audio", "pcmBase64": data.base64EncodedString(),
-                                            "durationMs": data.count / 32, "sampleRate": 16000]
+                var event: [String: Any] = ["type": "ptt_audio", "pcmBase64": result.full.base64EncodedString(),
+                                            "durationMs": result.full.count / 32, "sampleRate": 16000]
+                if !result.tail.isEmpty { event["tailPcmBase64"] = result.tail.base64EncodedString() }
                 event["context"] = snapshot
                 send(event)
             } else {
@@ -277,13 +293,14 @@ import IOKit.hidsystem
                 send(["type": "ptt_cancel", "reason": "too_short"])
             }
             refreshWarmth()
-            render(immediateHide: data == nil)
+            render(immediateHide: result == nil)
         }
     }
 
     private func cancel(_ reason: String, notify: Bool = true) {
         guard source != nil else { return }
         toggleLatched = false
+        livePartial = ""
         capture.cancel()
         context = nil
         source = nil
