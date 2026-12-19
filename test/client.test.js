@@ -153,7 +153,7 @@ test('all settings have bilingual controls and mode badges identify the last des
   const controls = view.all.filter(x => x.props.name)
   assert.deepEqual(controls.map(c => c.props.name).sort(), Object.keys(defaults).sort())
   assert.match(view.text, /Auto-stop after pause · VAD endpoint.*Pause before auto-stop.*1.2s \(recommended\)/)
-  assert.match(view.text, /Primary input mode.*Secondary hotkey.*Secondary action.*Screen context.*Polish dictation.*Rewrite selection/)
+  assert.match(view.text, /Voice input hotkey.*Hold hotkey for one-turn style directive.*Quick history paste hotkey.*Screen context.*Polish dictation.*Rewrite selection/)
   assert.match(view.text, /DSH chat.*Mail.*hello/)
   f.dispose()
 })

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 
 test('native widget handshakes and applies every warm mode without requesting microphone access', { skip: process.platform !== 'darwin' }, () => {
   const modes = ['always', 'smart', 'off']
-  const options = { inputMode: 'dictation', pttHotkey: 'f5', triggerMode: 'toggle', secondaryHotkey: 'option+space', secondaryTriggerMode: 'hold', secondaryAction: 'agent', screenContext: true, soundCues: true, hardwareAec: false }
+  const options = { inputMode: 'dictation', pttHotkey: 'f5', triggerMode: 'toggle', secondaryHotkey: 'option+space', secondaryTriggerMode: 'hold', secondaryAction: 'agent', screenContext: true, soundCues: true, hardwareAec: false, holdDirective: true, historyHotkey: 'option+h' }
   const commands = [...modes.map(micWarmMode => ({ type: 'settings', enabled: micWarmMode === 'off', floatingWidget: true, ...options, micWarmMode })), { type: 'approval', approval: {
     id: 'test', title: 'Test · no permission requested', detail: 'NDJSON fixture', options: [{ id: 'deny', label: '拒绝', role: 'deny' }],
   } }, { type: 'auto_release', holdId: 'stale' }, { type: 'approval_feedback', requestId: 'test', message: 'Test' }, { type: 'approval', approval: null }, { type: 'auto_release' }, { type: 'quit' }]
@@ -15,7 +15,7 @@ test('native widget handshakes and applies every warm mode without requesting mi
   const [ready, ...acks] = result.stdout.trim().split('\n').map(line => JSON.parse(line))
   assert.equal(ready.type, 'ready')
   assert.deepEqual(acks, modes.map(micWarmMode => ({ type: 'settings_applied', ...options, micWarmMode,
-    ...micWarmMode !== 'off' && { pttHotkey: 'off', secondaryHotkey: 'off' } })))
+    ...micWarmMode !== 'off' && { pttHotkey: 'off', secondaryHotkey: 'off', historyHotkey: 'off' } })))
 })
 
 test('native PCM pre-roll, release tail and approval isolation without opening the microphone', { skip: process.platform !== 'darwin' }, async t => {

@@ -136,22 +136,25 @@ private final class MiniWave: NSView {
         }
         let maxHeights: [CGFloat] = [9, 14, 17, 14, 9]
         let processing = state == "transcribing" || state == "polishing"
-        let auraColor: NSColor = processing ? .systemPurple : .systemMint
-        auraColor.withAlphaComponent(processing ? 0.16 : 0.14 + amplitude * 0.16).setFill()
+        let directive = state == "directive"
+        let auraColor: NSColor = directive ? .systemYellow : processing ? .systemPurple : .systemMint
+        auraColor.withAlphaComponent(processing ? 0.16 : 0.15 + amplitude * 0.16).setFill()
         NSBezierPath(ovalIn: NSRect(x: center.x - 9.5, y: center.y - 9.5, width: 19, height: 19)).fill()
         for i in 0..<5 {
-            let phase = sin(time * (processing ? 6.5 : 4.2) - Double(i) * 0.85)
+            let phase = sin(time * (processing ? 6.5 : 4.6) - Double(i) * 0.85)
             let energy: CGFloat
             if processing {
                 energy = 0.25 + 0.72 * CGFloat(0.5 + 0.5 * phase)
             } else {
                 let live = history[i]
-                let breath = 0.18 + 0.10 * CGFloat(0.5 + 0.5 * phase)
+                let breath = 0.20 + 0.12 * CGFloat(0.5 + 0.5 * phase)
                 energy = min(1, max(breath, live * 1.25))
             }
             let h = 3.6 + (maxHeights[i] - 3.6) * energy
             let tint: NSColor
-            if processing {
+            if directive {
+                tint = NSColor.systemYellow.blended(withFraction: CGFloat(i) / 4.0, of: .systemPurple) ?? .systemYellow
+            } else if processing {
                 tint = NSColor.systemPurple.blended(withFraction: CGFloat(i) / 4.0, of: .systemOrange) ?? .systemPurple
             } else {
                 tint = NSColor.systemMint.blended(withFraction: CGFloat(i) / 4.0, of: .cyan) ?? .systemMint
@@ -503,7 +506,7 @@ private final class PassthroughView: NSView {
         }
 
         miniWave.state = state
-        if state != "dictating" { meter(0) }
+        if state != "dictating" && state != "directive" { meter(0) }
 
         let clean = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -526,6 +529,11 @@ private final class PassthroughView: NSView {
             borderW = 1.25
             wash = NSColor.systemOrange.withAlphaComponent(0.11)
             textColor = NSColor.systemOrange.blended(withFraction: 0.45, of: .white) ?? NSColor.white.withAlphaComponent(0.75)
+        case "directive":
+            border = NSColor.systemYellow.withAlphaComponent(0.84)
+            borderW = 1.55
+            wash = NSColor.systemPurple.withAlphaComponent(0.16)
+            textColor = NSColor.systemYellow.blended(withFraction: 0.55, of: .white) ?? .white
         case "dictating":
             border = NSColor.systemMint.withAlphaComponent(0.78)
             borderW = 1.5

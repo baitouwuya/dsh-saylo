@@ -4,7 +4,7 @@ import Foundation
 // Lightweight synthesized earcons (~40–55ms) with smooth cosine envelopes.
 // No external sound files, zero disk I/O, subtle volume so VoiceProcessingIO AEC suppresses it cleanly.
 @MainActor final class VoiceSound {
-    enum Cue { case ready, done, cancel }
+    enum Cue { case ready, directive, done, cancel }
 
     var enabled = true
     private var cache: [Cue: Data] = [:]
@@ -21,6 +21,7 @@ import Foundation
         guard let sound = NSSound(data: data) else { return }
         switch cue {
         case .ready: sound.volume = 0.28
+        case .directive: sound.volume = 0.28
         case .done: sound.volume = 0.24
         case .cancel: sound.volume = 0.22
         }
@@ -42,6 +43,17 @@ import Foundation
                 let f = u < 0.42 ? 587.33 : 880.0
                 let s = 0.78 * sin(2 * .pi * f * t) + 0.22 * sin(4 * .pi * f * t)
                 return Int16(max(-32767, min(32767, s * env * 22000)))
+            }
+        case .directive:
+            // Distinct crystalline shimmer chord (F#5 -> B5, 62ms) for Hold-to-Direct mode
+            let n = Int(Double(rate) * 0.062)
+            pcm = (0..<n).map { i in
+                let t = Double(i) / Double(rate)
+                let u = Double(i) / Double(n)
+                let env = sin(.pi * min(1, u / 0.12)) * exp(-3.0 * max(0, u - 0.12))
+                let f = u < 0.48 ? 739.99 : 987.77
+                let s = 0.70 * sin(2 * .pi * f * t) + 0.30 * sin(2 * .pi * (f * 1.5) * t)
+                return Int16(max(-32767, min(32767, s * env * 21000)))
             }
         case .done:
             // Warm gentle confirmation pop (E5 + subtle octave, 56ms)

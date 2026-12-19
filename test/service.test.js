@@ -150,54 +150,43 @@ test('emergency Stop prevents a reviewed transcript from being queued after a pe
   dispose()
 })
 
-test('voice IME settings validate both independent bindings and all mode and privacy fields', () => {
+test('voice IME settings validate bindings, privacy fields and gracefully ignore legacy routing keys', () => {
   assert.deepEqual(validateSettings({}), {
-    ...defaults, inputMode: 'smart', pttHotkey: 'right_option', secondaryHotkey: 'option+space',
-    secondaryAction: 'agent', screenContext: true, dictationPolish: true, selectionRewrite: true,
+    ...defaults, pttHotkey: 'f5', triggerMode: 'toggle', holdDirective: true, historyHotkey: 'option+h',
+    screenContext: true, dictationPolish: true, selectionRewrite: true,
   })
-  for (const key of ['right_option', 'option+space', 'f5']) {
-    assert.throws(() => validateSettings({ pttHotkey: key, secondaryHotkey: key }), /must differ/)
-    assert.equal(validateSettings({ pttHotkey: 'off', secondaryHotkey: key }).secondaryHotkey, key)
-  }
-  assert.equal(validateSettings({ pttHotkey: 'off', secondaryHotkey: 'off' }).secondaryHotkey, 'off')
-  for (const patch of [{ inputMode: 'auto' }, { secondaryHotkey: 'x' }, { secondaryAction: 'smart' },
+  // Legacy keys from older cordis.patch.yml files are silently ignored on upgrade.
+  assert.deepEqual(validateSettings({ inputMode: 'dictation', secondaryHotkey: 'off', secondaryAction: 'agent' }), defaults)
+  for (const patch of [{ historyHotkey: 'x' }, { holdDirective: 'yes' },
     { screenContext: 1 }, { dictationPolish: null }, { selectionRewrite: 'false' }]) {
     assert.throws(() => validateSettings(patch), TypeError)
   }
 })
 
-for (const inputMode of ['smart', 'dictation', 'agent']) {
-  test(`${inputMode} routing matrix with and without a pinned session, including secondary overrides`, async () => {
-    const cases = [
-      [{ isDshFrontmost: true, isEditableText: true, selectedText: 'x' }, 'agent'],
-      [{ isEditableText: true }, 'dictation'], [{ selectedText: 'text' }, 'dictation'],
-      [{ isEditableText: false }, 'agent'],
-    ]
-    for (const pinned of [false, true]) for (const [context, smart] of cases) {
-      for (const intent of ['auto', 'agent', 'dictation']) {
-        const { services, prompts, dispose } = host()
-        const c = services.voiceEnhance, pasted = []
-        if (pinned) c.pin('A')
-        await c.configure({ inputMode })
-        const mode = intent === 'auto' ? inputMode === 'smart' ? smart : inputMode : intent
-        const submit = async () => c.submitAudioBuffer(c.beginWidgetCapture(undefined, intent), Buffer.alloc(2), 'pcm',
-          { appName: 'Notes', pid: 432, ...context }, (...args) => pasted.push(args))
-        if (!pinned && mode === 'agent') await assert.rejects(submit(), /live session/)
-        else {
-          await submit()
-          const status = await c.getStatus()
-          assert.equal(status.lastMode, mode)
-          assert.equal(status.lastTranscript, 'test')
-          assert.equal(status.lastTargetApp, mode === 'agent' ? 'DeepSeek Harness' : 'Notes')
-          assert.equal(status.state, mode === 'agent' ? 'executing' : 'pasted')
-        }
-        assert.equal(prompts.length, Number(pinned && mode === 'agent'))
-        assert.deepEqual(pasted, mode === 'dictation' ? [['test', 432]] : [])
-        dispose()
+test('intent routing cleanly separates default global dictation from explicit agent invocations', async () => {
+  for (const pinned of [false, true]) {
+    for (const intent of ['auto', 'agent', 'dictation']) {
+      const { services, prompts, dispose } = host()
+      const c = services.voiceEnhance, pasted = []
+      if (pinned) c.pin('A')
+      const mode = intent === 'agent' ? 'agent' : 'dictation'
+      const submit = async () => c.submitAudioBuffer(c.beginWidgetCapture(undefined, intent), Buffer.alloc(2), 'pcm',
+        { appName: 'Notes', pid: 432, isEditableText: true }, (...args) => pasted.push(args))
+      if (!pinned && mode === 'agent') await assert.rejects(submit(), /live session/)
+      else {
+        await submit()
+        const status = await c.getStatus()
+        assert.equal(status.lastMode, mode)
+        assert.equal(status.lastTranscript, 'test')
+        assert.equal(status.lastTargetApp, mode === 'agent' ? 'DeepSeek Harness' : 'Notes')
+        assert.equal(status.state, mode === 'agent' ? 'executing' : 'pasted')
       }
+      assert.equal(prompts.length, Number(pinned && mode === 'agent'))
+      assert.deepEqual(pasted, mode === 'dictation' ? [['test', 432]] : [])
+      dispose()
     }
-  })
-}
+  }
+})
 
 test('dictation publishes polish and transient pasted states; errors keep the transcript without sending to chat', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })

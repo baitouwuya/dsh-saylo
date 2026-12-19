@@ -63,8 +63,8 @@ function fixture(t, { stubborn, overrides, ...options } = {}) {
 test('native NDJSON handles split/coalesced frames, submits PCM once and forwards status, settings and focus', async t => {
   const { ctx, children: [p], calls } = fixture(t)
   await until(() => p.messages.length === 3)
-  assert.deepEqual(p.messages, [{ type: 'settings', enabled: true, floatingWidget: true, soundCues: true, hardwareAec: false, inputMode: 'smart', pttHotkey: 'right_option',
-    triggerMode: 'hold', secondaryHotkey: 'option+space', secondaryAction: 'agent', screenContext: true, micWarmMode: 'smart', voiceApproval: true },
+  assert.deepEqual(p.messages, [{ type: 'settings', enabled: true, floatingWidget: true, soundCues: true, hardwareAec: false, holdDirective: true, historyHotkey: 'option+h', inputMode: 'dictation', pttHotkey: 'f5',
+    triggerMode: 'toggle', secondaryHotkey: 'off', secondaryAction: 'agent', screenContext: true, micWarmMode: 'smart', voiceApproval: true },
     { type: 'status', state: 'idle' }, { type: 'approval', approval: null }])
   p.send(start.slice(0, 7))
   p.send(start.slice(7) + audio + audio + frame('focus_session'))
@@ -205,11 +205,11 @@ test('native context and intent reach the coordinator; paste waits for its own r
   } })
   const hold = frame('ptt_start', { intent: 'dictation' }) + frame('ptt_audio', { sampleRate: 16000, pcmBase64: 'AQI=', context })
   await until(() => p.messages.length === 3)
-  ctx.emit('voice-enhance/settings', { ...defaults, secondaryHotkey: 'f5', secondaryAction: 'dictation', screenContext: false })
+  ctx.emit('voice-enhance/settings', { ...defaults, historyHotkey: 'option+v', holdDirective: false, screenContext: false })
   p.send(hold)
   await until(() => p.messages.at(-1)?.type === 'paste_text')
-  assert.equal(p.messages[3].secondaryHotkey, 'f5')
-  assert.equal(p.messages[3].secondaryAction, 'dictation')
+  assert.equal(p.messages[3].historyHotkey, 'option+v')
+  assert.equal(p.messages[3].holdDirective, false)
   assert.equal(p.messages[3].screenContext, false)
   assert.deepEqual(p.messages.at(-1), { type: 'paste_text', id: 'hold-1', text: 'new\ntext', targetPid: 88 })
   p.send(frame('paste_result', { id: 'ignored', ok: true }) + frame('focus_session'))

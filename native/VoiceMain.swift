@@ -3,12 +3,19 @@ import ApplicationServices
 import IOKit.hidsystem
 
 @main @MainActor final class VoiceMain: NSObject, NSApplicationDelegate {
+    private enum DirectivePhase { case none, pending, recording, transcribing, active }
+
     private var keyTap: CFMachPort?
-    private var hotkey = "off", secondary = "off", secondaryAction = "agent", inputMode = "smart", triggerMode = "hold", secondaryTriggerMode = "hold"
+    private var hotkey = "off", secondary = "off", secondaryAction = "agent", inputMode = "dictation", triggerMode = "hold", secondaryTriggerMode = "hold"
+    private var holdDirective = true
+    private var historyHotkey = "option+h"
     private var toggleLatched = false
     private var releasing = false
     private var swallowEscapeUp = false
     private var readyCuePlayed = false
+    private var directivePhase: DirectivePhase = .none
+    private var directiveTimer: Timer?
+    private var directiveText = ""
     private var lastAutoFinishAt: TimeInterval = 0
     private var pressedAt: TimeInterval = 0
     private var screenContext = true
@@ -16,7 +23,12 @@ import IOKit.hidsystem
     private var context: VoiceContext?
     private let paste = VoicePaste()
     private let sound = VoiceSound()
-    private var noKeys: Bool { hotkey == "off" && secondary == "off" }
+    private var historyEntries: [VoiceHistoryEntry] = []
+    private var historyTargetPid: pid_t?
+    private lazy var historyPanel = VoiceHistoryPanel { [weak self] entry in
+        self?.pasteHistoryEntry(entry)
+    }
+    private var noKeys: Bool { hotkey == "off" && secondary == "off" && historyHotkey == "off" }
     private var enabled = false
     private let capture = VoiceCapture()
     private var warmMode = "smart"
@@ -124,22 +136,45 @@ import IOKit.hidsystem
             }
             secondaryTriggerMode = secTrig
             secondaryAction = msg["secondaryAction"] as? String ?? "agent"
-            inputMode = msg["inputMode"] as? String ?? "smart"
+            inputMode = msg["inputMode"] as? String ?? "dictation"
             screenContext = msg["screenContext"] as? Bool == true
             sound.enabled = msg["soundCues"] as? Bool ?? true
+            holdDirective = msg["holdDirective"] as? Bool ?? true
+            let nextHistoryKey = enabled ? msg["historyHotkey"] as? String ?? "option+h" : "off"
             let aec = msg["hardwareAec"] as? Bool ?? false
             capture.setHardwareAec(aec)
-            if next != hotkey || second != secondary || !enabled {
+            if next != hotkey || second != secondary || nextHistoryKey != historyHotkey || !enabled {
                 cancel("settings")
+                historyPanel.dismiss()
                 hotkey = next
                 secondary = second
+                historyHotkey = nextHistoryKey
                 monitor()
             }
             refreshWarmth()
             render(immediateHide: true)
             send(["type": "settings_applied", "micWarmMode": warmMode, "pttHotkey": hotkey, "triggerMode": triggerMode,
                   "secondaryHotkey": secondary, "secondaryTriggerMode": secondaryTriggerMode, "secondaryAction": secondaryAction,
-                  "inputMode": inputMode, "screenContext": screenContext, "soundCues": sound.enabled, "hardwareAec": aec])
+                  "inputMode": inputMode, "screenContext": screenContext, "soundCues": sound.enabled, "hardwareAec": aec,
+                  "holdDirective": holdDirective, "historyHotkey": historyHotkey])
+        case "history_items":
+            if let raw = msg["items"] as? [[String: Any]] {
+                let fmt = DateFormatter()
+                fmt.dateFormat = "HH:mm"
+                historyEntries = raw.compactMap { item in
+                    guard let text = item["text"] as? String, !text.isEmpty else { return nil }
+                    let id = item["id"] as? String ?? UUID().uuidString
+                    let appName = item["appName"] as? String ?? ""
+                    let ts = (item["createdAt"] as? Double).map { fmt.string(from: Date(timeIntervalSince1970: $0 / 1000.0)) } ?? ""
+                    return VoiceHistoryEntry(id: id, text: text, appName: appName, timeLabel: ts)
+                }
+            }
+        case "directive_ready":
+            guard source != nil || isActive(state) else { return }
+            let text = (msg["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            directiveText = text
+            directivePhase = text.isEmpty ? .none : .active
+            render()
         case "paste_text":
             guard let id = msg["id"] as? String, let text = msg["text"] as? String, !text.isEmpty else {
                 return send(["type": "error", "code": "protocol_error", "message": "Invalid paste command"])
@@ -195,7 +230,11 @@ import IOKit.hidsystem
             state = msg["state"] as? String ?? "idle"
             problem = msg["error"] as? String ?? ""
             transcript = msg["lastTranscript"] as? String ?? ""
-            if source == nil && !["transcribing", "polishing"].contains(state) { livePartial = "" }
+            if source == nil && !["transcribing", "polishing"].contains(state) {
+                livePartial = ""
+                directivePhase = .none
+                directiveText = ""
+            }
             if ["executing", "steering", "listening"].contains(state) { dictationFlow = false }
             else if ["polishing", "pasted", "copied"].contains(state) { dictationFlow = true }
             if ["pasted", "copied"].contains(state) && !["pasted", "copied"].contains(prevState) {
@@ -247,19 +286,28 @@ import IOKit.hidsystem
             dictationFlow = true
         }
         let preparing = source != nil && !releasing && !capture.isReady
-        let effective = source == nil ? state : releasing ? "transcribing" : preparing ? "preparing" : dictating ? "dictating" : "listening"
-        let useDictationBar = approval == nil && feedback == nil && (dictationFlow || ["dictating", "polishing", "pasted", "copied"].contains(effective))
+        let effective = source == nil ? state
+            : releasing ? "transcribing"
+            : directivePhase == .recording ? "directive"
+            : preparing ? "preparing"
+            : dictating ? "dictating" : "listening"
+        let useDictationBar = approval == nil && feedback == nil && (dictationFlow || ["directive", "dictating", "polishing", "pasted", "copied"].contains(effective))
+        let dirBadge = directivePhase == .transcribing ? "✦ 指令识别中… · "
+            : (!directiveText.isEmpty ? "✦ \(directiveText) · " : "")
         let barContent: (String, Bool)
         switch effective {
         case "preparing":
             barContent = (dictationHasSelection ? "选中改写 · 启动中…" : "启动中…", true)
+        case "directive":
+            barContent = ("✦ 风格指令 · 说出要求，松开开始正文…", false)
         case "dictating":
-            barContent = !livePartial.isEmpty ? (livePartial, false)
-                : (dictationHasSelection ? "选中改写 · 请说话…" : "请说话…", true)
+            barContent = !livePartial.isEmpty ? ("\(dirBadge)\(livePartial)", false)
+                : (!dirBadge.isEmpty ? ("\(dirBadge)请说正文…", false)
+                   : (dictationHasSelection ? "选中改写 · 请说话…" : "请说话…", true))
         case "transcribing":
-            barContent = !livePartial.isEmpty ? (livePartial, false) : ("识别中…", true)
+            barContent = !livePartial.isEmpty ? ("\(dirBadge)\(livePartial)", false) : ("\(dirBadge)识别中…", true)
         case "polishing":
-            barContent = !livePartial.isEmpty ? (livePartial, false) : ("润色中…", true)
+            barContent = !livePartial.isEmpty ? ("\(dirBadge)\(livePartial)", false) : ("\(dirBadge)润色中…", true)
         case "pasted":
             barContent = !transcript.isEmpty ? (transcript, false) : ("已上屏", false)
         case "copied":
@@ -343,6 +391,12 @@ import IOKit.hidsystem
         source = from
         toggleLatched = latched
         readyCuePlayed = false
+        directiveTimer?.invalidate()
+        directiveTimer = nil
+        directivePhase = .none
+        directiveText = ""
+        capture.suppressChunks = false
+        historyPanel.dismiss()
         livePartial = ""
         dictationHasSelection = false
         intent = from == secondary ? secondaryAction : inputMode == "smart" ? "auto" : inputMode
@@ -368,6 +422,9 @@ import IOKit.hidsystem
         guard source == from, !releasing else { return }
         releasing = true
         toggleLatched = false
+        directiveTimer?.invalidate()
+        directiveTimer = nil
+        capture.suppressChunks = false
         startCooldown()
         // Switch immediately to transcribing UI so the user gets 0ms confirmation that F5 stopped capture.
         render()
@@ -386,6 +443,8 @@ import IOKit.hidsystem
                 send(event)
             } else {
                 livePartial = ""
+                directivePhase = .none
+                directiveText = ""
                 dictationFlow = false
                 state = "idle"
                 send(["type": "ptt_cancel", "reason": "too_short"])
@@ -400,6 +459,11 @@ import IOKit.hidsystem
         releasing = false
         toggleLatched = false
         readyCuePlayed = false
+        directiveTimer?.invalidate()
+        directiveTimer = nil
+        directivePhase = .none
+        directiveText = ""
+        capture.suppressChunks = false
         livePartial = ""
         dictationFlow = false
         dictationHasSelection = false
@@ -429,6 +493,11 @@ import IOKit.hidsystem
             releasing = false
             toggleLatched = false
             readyCuePlayed = false
+            directiveTimer?.invalidate()
+            directiveTimer = nil
+            directivePhase = .none
+            directiveText = ""
+            capture.suppressChunks = false
             livePartial = ""
             dictationFlow = false
             dictationHasSelection = false
@@ -478,6 +547,58 @@ import IOKit.hidsystem
         key == hotkey ? triggerMode : secondaryTriggerMode
     }
 
+    private func pasteHistoryEntry(_ entry: VoiceHistoryEntry) {
+        let target = historyTargetPid
+        historyTargetPid = nil
+        paste.paste(entry.text, targetPid: target) { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case .pasted:
+                self.sound.play(.done)
+                self.transcript = entry.text
+                self.dictationFlow = true
+                self.state = "pasted"
+                self.render()
+                self.hideTimer?.invalidate()
+                self.hideTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, self.source == nil, self.state == "pasted" else { return }
+                        self.state = "idle"
+                        self.render(immediateHide: true)
+                    }
+                }
+            case .copied:
+                self.sound.play(.done)
+                self.transcript = entry.text
+                self.dictationFlow = true
+                self.state = "copied"
+                self.render()
+                self.hideTimer?.invalidate()
+                self.hideTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, self.source == nil, self.state == "copied" else { return }
+                        self.state = "idle"
+                        self.render(immediateHide: true)
+                    }
+                }
+            case .failed(let err):
+                self.problem = err
+                self.state = "error"
+                self.render()
+            }
+        }
+    }
+
+    private func toggleHistoryPanel() {
+        if historyPanel.isVisible {
+            historyPanel.dismiss()
+            return
+        }
+        guard enabled, source == nil, !isActive(state), approval == nil else { return }
+        historyTargetPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        historyPanel.present(items: historyEntries)
+    }
+
     private func handleTriggerDown(_ key: String) {
         if source == key {
             if toggleLatched || modeFor(key) == "toggle" { release(key) }
@@ -486,11 +607,47 @@ import IOKit.hidsystem
         guard source == nil, !releasing else { return }
         if ProcessInfo.processInfo.systemUptime - lastAutoFinishAt < 0.8 { return }
         pressedAt = ProcessInfo.processInfo.systemUptime
-        begin(key, latched: modeFor(key) == "toggle")
+        let latched = modeFor(key) == "toggle"
+        begin(key, latched: latched)
+        if source == key && latched && holdDirective && key == hotkey && approval == nil {
+            directivePhase = .pending
+            directiveTimer?.invalidate()
+            directiveTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.source == key, !self.releasing, self.directivePhase == .pending else { return }
+                    self.directivePhase = .recording
+                    self.capture.suppressChunks = true
+                    self.sound.play(.directive)
+                    self.send(["type": "ptt_directive_start"])
+                    self.render()
+                }
+            }
+        }
     }
 
     private func handleTriggerUp(_ key: String) {
         guard source == key else { return }
+        if directivePhase == .pending {
+            directiveTimer?.invalidate()
+            directiveTimer = nil
+            directivePhase = .none
+        } else if directivePhase == .recording {
+            directiveTimer?.invalidate()
+            directiveTimer = nil
+            let dirPcm = capture.splitDirective()
+            capture.suppressChunks = false
+            toggleLatched = true
+            livePartial = ""
+            if dirPcm.count >= 6_400 {
+                directivePhase = .transcribing
+                send(["type": "ptt_directive_audio", "pcmBase64": dirPcm.base64EncodedString(), "sampleRate": 16000])
+            } else {
+                directivePhase = .none
+            }
+            sound.play(.ready)
+            render()
+            return
+        }
         switch modeFor(key) {
         case "toggle":
             // Stay recording hands-free until the user presses the hotkey again (or Esc to cancel).
@@ -507,8 +664,56 @@ import IOKit.hidsystem
         }
     }
 
+    private func historyNumberIndex(_ code: UInt16) -> Int? {
+        // US QWERTY digit keyCodes 1..9
+        switch code {
+        case 18: return 0
+        case 19: return 1
+        case 20: return 2
+        case 21: return 3
+        case 23: return 4
+        case 22: return 5
+        case 26: return 6
+        case 28: return 7
+        case 25: return 8
+        default: return nil
+        }
+    }
+
     private func key(_ event: NSEvent) -> Bool {
         let code = event.keyCode, flags = event.modifierFlags
+        let mods = flags.intersection([.command, .control, .shift, .option])
+
+        // Global History Quick-Paste Picker key interception when visible.
+        if historyPanel.isVisible {
+            if event.type == .keyDown {
+                if code == 53 {
+                    historyPanel.dismiss()
+                    swallowEscapeUp = true
+                    return true
+                }
+                if code == 126 { historyPanel.move(-1); return true }
+                if code == 125 { historyPanel.move(1); return true }
+                if code == 36 || code == 76 { historyPanel.pickSelected(); return true }
+                if mods.isEmpty, let idx = historyNumberIndex(code) {
+                    historyPanel.pick(index: idx)
+                    return true
+                }
+            }
+            if event.type == .keyUp && code == 53 && swallowEscapeUp {
+                swallowEscapeUp = false
+                return true
+            }
+        }
+
+        // Toggle History Quick-Paste Picker (Option+H or Option+V)
+        if event.type == .keyDown && !event.isARepeat && mods == .option {
+            if (historyHotkey == "option+h" && code == 4) || (historyHotkey == "option+v" && code == 9) {
+                toggleHistoryPanel()
+                return true
+            }
+        }
+
         if code == 53 {
             if event.type == .keyDown {
                 if source != nil || isActive(state) {
@@ -531,7 +736,6 @@ import IOKit.hidsystem
             }
         }
         guard !noKeys, source != "button" else { return false }
-        let mods = flags.intersection([.command, .control, .shift, .option])
         let f5Enabled = [hotkey, secondary].contains("f5")
         if event.type == .keyUp {
             if code == 49 { handleTriggerUp("option+space") }

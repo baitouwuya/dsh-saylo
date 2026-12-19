@@ -212,11 +212,11 @@ test('ordinary dictation never steers or approves across a permission appearing 
   assert.equal(f.v.snapshot().awaitingSend, false)
 })
 
-test('visible approvals override every input mode and hotkey intent, never paste or invoke the dictation LLM', async () => {
-  for (const inputMode of ['smart', 'dictation', 'agent']) for (const intent of ['auto', 'dictation', 'agent']) {
+test('visible approvals override every hotkey intent, never paste or invoke the dictation LLM', async () => {
+  for (const intent of ['auto', 'dictation', 'agent']) {
     const spoken = []
     const f = fixture({ snapshot: () => ({ id: 'card', revision: 1 }), speak: (_, text) => spoken.push(text) })
-    Object.assign(f.settings, { inputMode, voiceApproval: true, dictationPolish: true })
+    Object.assign(f.settings, { voiceApproval: true, dictationPolish: true })
     f.sessions.current = () => undefined
     f.result.resolve({ text: '允许' })
     await f.v.submitAudioBuffer(f.v.begin('card', intent), [0, 0], 'pcm', { isEditableText: true }, assert.fail)
@@ -226,18 +226,18 @@ test('visible approvals override every input mode and hotkey intent, never paste
   }
 })
 
-test('an intervening approval cancels a smart paste, and a late pin cannot acquire a sessionless hold', async () => {
+test('an intervening approval cancels dictation paste, and agent holds require a bound session', async () => {
   let revision = 0
   const f = fixture({ snapshot: () => ({ revision }) })
-  f.settings.inputMode = 'smart'
   f.sessions.current = () => undefined
   const start = () => f.v.begin(undefined, 'auto')
   const job = f.v.submitAudioBuffer(start(), [0, 0], 'pcm', { isEditableText: true }, assert.fail)
   revision++
   f.result.resolve({ text: 'allow' })
   await job
-  const id = start()
+  const id = f.v.begin(undefined, 'auto')
   f.sessions.current = () => f.agent
-  await assert.rejects(f.v.submitAudioBuffer(id, [0, 0], 'pcm', {}), /changed/)
+  assert.throws(() => f.v.begin(undefined, 'agent'), /already active/)
+  f.v.discard(id)
   assert.deepEqual(f.sent, [])
 })

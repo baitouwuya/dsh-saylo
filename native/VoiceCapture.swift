@@ -68,6 +68,16 @@ final class VoicePCM: @unchecked Sendable {
     func finish() -> Data {
         finishWithTail().full
     }
+    // Extract recorded directive audio and immediately start fresh body recording without closing the mic.
+    func splitDirective() -> Data {
+        lock.withLock {
+            let full = recording ?? Data()
+            recording = Data()
+            prefixBytes = 0
+            sentCursor = 0
+            return full
+        }
+    }
     func discard() {
         lock.withLock {
             recording = nil; prefixBytes = 0; sentCursor = 0
@@ -104,6 +114,7 @@ private final class ReadyLatch: @unchecked Sendable {
     private var tail: Task<Void, Never>?
     private var keepWarm = false
     private var hardwareAec = false
+    var suppressChunks = false
     var onReady: () -> Void = {}
     var onLevel: (CGFloat) -> Void = { _ in }
     var onChunk: (Data) -> Void = { _ in }
@@ -146,7 +157,7 @@ private final class ReadyLatch: @unchecked Sendable {
                 if ProcessInfo.processInfo.systemUptime - press >= 120 { self.onLimit() }
                 else {
                     self.onLevel(self.samples.level)
-                    if self.tail == nil, let chunk = self.samples.drainChunk() {
+                    if self.tail == nil, !self.suppressChunks, let chunk = self.samples.drainChunk() {
                         self.onChunk(chunk)
                     }
                 }
@@ -283,6 +294,11 @@ private final class ReadyLatch: @unchecked Sendable {
         var sum = 0.0
         for i in 0..<count { let x = Double(ptr[i]) / 32768; sum += x * x }
         sink.append(Data(bytes: ptr, count: count * 2), level: min(1, sqrt(sum / Double(count)) * 6))
+    }
+
+    func splitDirective() -> Data {
+        press = ProcessInfo.processInfo.systemUptime
+        return samples.splitDirective()
     }
 
     func release(_ callback: @escaping ((full: Data, tail: Data)?) -> Void) {

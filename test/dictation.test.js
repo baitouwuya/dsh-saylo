@@ -151,3 +151,13 @@ test('customPolishPrompt injects user preference and repolishText supports conci
   assert.equal(trimmed, '优化延迟')
   assert.match(conciseCtx.calls[0].system, /直接输出短句/)
 })
+
+test('per-turn Hold-to-Direct voice directive overrides polish settings and allows expanded translations', async () => {
+  const ctx = model('Could you help me check why the build pipeline is failing today?')
+  // Even with dictationPolish disabled, an explicit per-turn directive runs the polisher.
+  const out = await dictate(ctx, '帮我看下今天构建为什么失败', {
+    appName: 'Slack', windowTitle: 'Dev', screenLines: [], surroundingText: '', selectedText: '',
+  }, { ...defaults, dictationPolish: false }, new AbortController().signal, {}, { directive: '英文输入' })
+  assert.equal(out.text, 'Could you help me check why the build pipeline is failing today?')
+  assert.match(ctx.calls[0].system, /最高优先级.*英文输入/)
+})
