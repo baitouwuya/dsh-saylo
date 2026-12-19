@@ -24,6 +24,8 @@ import IOKit.hidsystem
         }
     }
     private var state = "idle", transcript = "", problem = "", livePartial = ""
+    private var dictationFlow = false
+    private var dictationHasSelection = false
     private var approval: VoiceApproval?
     private var voiceApproval = true
     private var feedback: String?
@@ -152,7 +154,9 @@ import IOKit.hidsystem
             state = msg["state"] as? String ?? "idle"
             problem = msg["error"] as? String ?? ""
             transcript = msg["lastTranscript"] as? String ?? ""
-            if source == nil { livePartial = "" }
+            if source == nil && !["transcribing", "polishing"].contains(state) { livePartial = "" }
+            if ["executing", "steering", "listening"].contains(state) { dictationFlow = false }
+            else if ["polishing", "pasted"].contains(state) { dictationFlow = true }
             if isActive(prevState) && !isActive(state) { startCooldown() }
             refreshWarmth()
             if noKeys && isActive(prevState) != isActive(state) { monitor() }
@@ -187,18 +191,46 @@ import IOKit.hidsystem
         }
         let hint = activeHint
         let live = context?.value
-        let dictating = context != nil && (intent == "dictation" || (intent == "auto" && live?.isDshFrontmost == false &&
+        let dictating = source != nil && approval == nil && context != nil && (intent == "dictation" || (intent == "auto" && live?.isDshFrontmost == false &&
             (live?.isEditableText == true || live?.selectedText.isEmpty == false)))
+        if source != nil {
+            dictationFlow = dictating
+            dictationHasSelection = !(live?.selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        } else if approval != nil || ["executing", "steering", "listening"].contains(state) {
+            dictationFlow = false
+        } else if ["polishing", "pasted"].contains(state) {
+            dictationFlow = true
+        }
         let effective = source == nil ? state : dictating ? "dictating" : "listening"
+        let useDictationBar = approval == nil && feedback == nil && (dictationFlow || ["dictating", "polishing", "pasted"].contains(effective))
+        let barContent: (String, Bool)
+        switch effective {
+        case "dictating":
+            barContent = !livePartial.isEmpty ? (livePartial, false)
+                : (dictationHasSelection ? "选中改写 · 聆听中…" : "聆听中…", true)
+        case "transcribing":
+            barContent = !livePartial.isEmpty ? (livePartial, false) : ("识别中…", true)
+        case "polishing":
+            barContent = !livePartial.isEmpty ? (livePartial, false) : ("润色中…", true)
+        case "pasted":
+            barContent = !transcript.isEmpty ? (transcript, false) : ("已上屏", false)
+        case "error":
+            barContent = (!problem.isEmpty ? problem : "语音输入出错", false)
+        default:
+            let fallback = !transcript.isEmpty ? transcript : (!livePartial.isEmpty ? livePartial : "聆听中…")
+            barContent = (fallback, true)
+        }
         panel.approval(approval, hint: feedback ?? (voiceApproval ? "点击按钮，或按住 " + key + " 说「允许 / 拒绝」" : "请选择授权范围")) { [weak self] id, option in
             guard self?.approval?.id == id else { return }
             self?.send(["type": "approval_action", "requestId": id, "optionId": option])
         }
-        panel.update(state: effective, hint: approval == nil ? feedback ?? hint : hint)
+        panel.update(state: effective, hint: approval == nil ? feedback ?? hint : hint,
+                     dictationBar: useDictationBar, barText: barContent.0, barMuted: barContent.1)
         hideTimer?.invalidate()
         hideTimer = nil
         guard enabled else {
             wasActive = false
+            dictationFlow = false
             panel.show(false)
             return
         }
@@ -219,6 +251,7 @@ import IOKit.hidsystem
             hideTimer = Timer.scheduledTimer(withTimeInterval: 3.5, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, !self.isActive(self.source == nil ? self.state : "listening") else { return }
+                    self.dictationFlow = false
                     self.panel.show(false)
                 }
             }
@@ -226,6 +259,7 @@ import IOKit.hidsystem
         }
         if immediateHide || !wasActive {
             wasActive = false
+            dictationFlow = false
             panel.show(false)
             return
         }
@@ -233,6 +267,7 @@ import IOKit.hidsystem
         hideTimer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, !self.isActive(self.source == nil ? self.state : "listening") else { return }
+                self.dictationFlow = false
                 self.panel.show(false)
             }
         }
@@ -257,7 +292,9 @@ import IOKit.hidsystem
         if approval != nil && !voiceApproval { return }
         source = from
         livePartial = ""
+        dictationHasSelection = false
         intent = from == secondary ? secondaryAction : inputMode == "smart" ? "auto" : inputMode
+        dictationFlow = approval == nil && intent == "dictation"
         if approval == nil {
             context = VoiceContext(screenContext: screenContext) { [weak self] in self?.render() }
         }
@@ -278,7 +315,6 @@ import IOKit.hidsystem
         capture.release { [weak self] result in
             guard let self else { return }
             source = nil
-            livePartial = ""
             let snapshot = context?.value.message
             context = nil
             if let result {
@@ -289,6 +325,8 @@ import IOKit.hidsystem
                 event["context"] = snapshot
                 send(event)
             } else {
+                livePartial = ""
+                dictationFlow = false
                 state = "idle"
                 send(["type": "ptt_cancel", "reason": "too_short"])
             }
@@ -301,6 +339,8 @@ import IOKit.hidsystem
         guard source != nil else { return }
         toggleLatched = false
         livePartial = ""
+        dictationFlow = false
+        dictationHasSelection = false
         capture.cancel()
         context = nil
         source = nil
