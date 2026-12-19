@@ -515,6 +515,187 @@ private final class PassthroughView: NSView {
         if isVisible { orderOut(nil) }
     }
 
+    // Lightweight native Markdown -> NSAttributedString renderer for Dynamic Island Result Card
+    // (headings, bullet/numbered lists with hanging indent, **bold**, `inline code`, fenced code, quotes).
+    private static func renderMarkdown(_ raw: String) -> NSAttributedString {
+        let baseFont = NSFont.systemFont(ofSize: 13.5, weight: .regular)
+        let boldFont = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+        let codeFont = NSFont.monospacedSystemFont(ofSize: 12.2, weight: .regular)
+        let headingFont = NSFont.systemFont(ofSize: 14.5, weight: .bold)
+        let subheadFont = NSFont.systemFont(ofSize: 13.8, weight: .semibold)
+        let ink = NSColor.white.withAlphaComponent(0.95)
+        let muted = NSColor.white.withAlphaComponent(0.72)
+        let accent = NSColor.systemMint.blended(withFraction: 0.25, of: .white) ?? .systemMint
+        let codeBg = NSColor.white.withAlphaComponent(0.11)
+
+        func renderInline(_ line: String, font: NSFont, color: NSColor) -> NSMutableAttributedString {
+            let out = NSMutableAttributedString()
+            let ns = line as NSString
+            let len = ns.length
+            var idx = 0
+            while idx < len {
+                // Inline code: `...`
+                if ns.character(at: idx) == 96 {
+                    let close = ns.range(of: "`", options: [], range: NSRange(location: idx + 1, length: len - idx - 1))
+                    if close.location != NSNotFound {
+                        let inner = ns.substring(with: NSRange(location: idx + 1, length: close.location - idx - 1))
+                        out.append(NSAttributedString(string: " \(inner) ", attributes: [
+                            .font: codeFont,
+                            .foregroundColor: accent,
+                            .backgroundColor: codeBg,
+                        ]))
+                        idx = close.location + 1
+                        continue
+                    }
+                }
+                // Bold: **...**
+                if idx + 1 < len, ns.character(at: idx) == 42, ns.character(at: idx + 1) == 42 {
+                    let close = ns.range(of: "**", options: [], range: NSRange(location: idx + 2, length: len - idx - 2))
+                    if close.location != NSNotFound {
+                        let inner = ns.substring(with: NSRange(location: idx + 2, length: close.location - idx - 2))
+                        out.append(NSAttributedString(string: inner, attributes: [
+                            .font: boldFont,
+                            .foregroundColor: NSColor.white,
+                        ]))
+                        idx = close.location + 2
+                        continue
+                    }
+                }
+                // Accumulate plain run until next special marker (` or *)
+                var next = idx + 1
+                while next < len {
+                    let ch = ns.character(at: next)
+                    if ch == 96 || (ch == 42 && next + 1 < len && ns.character(at: next + 1) == 42) { break }
+                    next += 1
+                }
+                let seg = ns.substring(with: NSRange(location: idx, length: next - idx))
+                out.append(NSAttributedString(string: seg, attributes: [.font: font, .foregroundColor: color]))
+                idx = next
+            }
+            return out
+        }
+
+        let result = NSMutableAttributedString()
+        let lines = raw.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        var inCodeBlock = false
+
+        for (i, rawLine) in lines.enumerated() {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                inCodeBlock.toggle()
+                continue
+            }
+            if result.length > 0 {
+                result.append(NSAttributedString(string: "\n"))
+            }
+            if inCodeBlock {
+                let para = NSMutableParagraphStyle()
+                para.lineSpacing = 3
+                para.firstLineHeadIndent = 10
+                para.headIndent = 10
+                para.paragraphSpacing = 2
+                result.append(NSAttributedString(string: rawLine.isEmpty ? " " : rawLine, attributes: [
+                    .font: codeFont,
+                    .foregroundColor: accent,
+                    .backgroundColor: codeBg,
+                    .paragraphStyle: para,
+                ]))
+                continue
+            }
+            if trimmed.isEmpty {
+                let para = NSMutableParagraphStyle()
+                para.maximumLineHeight = 8
+                result.append(NSAttributedString(string: " ", attributes: [.font: baseFont, .paragraphStyle: para]))
+                continue
+            }
+
+            // Headings (# / ## / ###)
+            if let range = trimmed.range(of: #"^#{1,3}\s+"#, options: .regularExpression) {
+                let level = trimmed[range].filter { $0 == "#" }.count
+                let content = String(trimmed[range.upperBound...])
+                let para = NSMutableParagraphStyle()
+                para.paragraphSpacingBefore = i == 0 ? 0 : 6
+                para.paragraphSpacing = 4
+                let attr = renderInline(content, font: level == 1 ? headingFont : subheadFont, color: .white)
+                attr.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: attr.length))
+                result.append(attr)
+                continue
+            }
+
+            // Unordered bullets (- / * / •)
+            if let range = rawLine.range(of: #"^(\s*)[-*•]\s+"#, options: .regularExpression) {
+                let indentSpaces = rawLine.prefix(while: { $0 == " " }).count
+                let nest = CGFloat(min(2, indentSpaces / 2)) * 12
+                let content = String(rawLine[range.upperBound...])
+                let para = NSMutableParagraphStyle()
+                para.lineSpacing = 4
+                para.paragraphSpacing = 4
+                para.firstLineHeadIndent = nest
+                para.headIndent = nest + 14
+                let bullet = NSMutableAttributedString(string: "• ", attributes: [
+                    .font: boldFont,
+                    .foregroundColor: accent,
+                    .paragraphStyle: para,
+                ])
+                let body = renderInline(content, font: baseFont, color: ink)
+                body.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: body.length))
+                bullet.append(body)
+                result.append(bullet)
+                continue
+            }
+
+            // Ordered lists (1. / 2. / 1) )
+            if let range = rawLine.range(of: #"^(\s*)(\d+[.)])\s+"#, options: .regularExpression) {
+                let prefix = rawLine[range].trimmingCharacters(in: .whitespaces)
+                let content = String(rawLine[range.upperBound...])
+                let para = NSMutableParagraphStyle()
+                para.lineSpacing = 4
+                para.paragraphSpacing = 4
+                para.firstLineHeadIndent = 0
+                para.headIndent = 20
+                let num = NSMutableAttributedString(string: "\(prefix) ", attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold),
+                    .foregroundColor: accent,
+                    .paragraphStyle: para,
+                ])
+                let body = renderInline(content, font: baseFont, color: ink)
+                body.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: body.length))
+                num.append(body)
+                result.append(num)
+                continue
+            }
+
+            // Blockquote (> ...)
+            if trimmed.hasPrefix("> ") {
+                let content = String(trimmed.dropFirst(2))
+                let para = NSMutableParagraphStyle()
+                para.lineSpacing = 4
+                para.paragraphSpacing = 4
+                para.firstLineHeadIndent = 10
+                para.headIndent = 10
+                let quote = NSMutableAttributedString(string: "▎ ", attributes: [
+                    .font: boldFont,
+                    .foregroundColor: accent.withAlphaComponent(0.7),
+                    .paragraphStyle: para,
+                ])
+                let body = renderInline(content, font: baseFont, color: muted)
+                body.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: body.length))
+                quote.append(body)
+                result.append(quote)
+                continue
+            }
+
+            // Normal paragraph
+            let para = NSMutableParagraphStyle()
+            para.lineSpacing = 4.5
+            para.paragraphSpacing = 5
+            let attr = renderInline(rawLine, font: baseFont, color: ink)
+            attr.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: attr.length))
+            result.append(attr)
+        }
+        return result
+    }
+
     func showResultCard(title: String, text: String) {
         let activeScreen = barScreen ?? NSScreen.main ?? NSScreen.screens.first
         guard let visible = activeScreen?.visibleFrame else { return }
@@ -533,20 +714,13 @@ private final class PassthroughView: NSView {
         hasShadow = false
         isMovableByWindowBackground = false
 
-        let cardW: CGFloat = min(500, max(320, floor(visible.width * 0.44)))
+        let cardW: CGFloat = min(540, max(340, floor(visible.width * 0.46)))
         let textInsetW = cardW - 36
-        let font = NSFont.systemFont(ofSize: 13.5, weight: .regular)
-        let para = NSMutableParagraphStyle()
-        para.lineSpacing = 4.5
-        let attr = NSAttributedString(string: text, attributes: [
-            .font: font,
-            .foregroundColor: NSColor.white.withAlphaComponent(0.95),
-            .paragraphStyle: para,
-        ])
-        let measured = attr.boundingRect(with: NSSize(width: textInsetW - 8, height: 1200),
+        let attr = Self.renderMarkdown(text)
+        let measured = attr.boundingRect(with: NSSize(width: textInsetW - 8, height: 2400),
                                          options: [.usesLineFragmentOrigin, .usesFontLeading])
         let headerH: CGFloat = 40
-        let bodyH = min(260, max(44, ceil(measured.height) + 18))
+        let bodyH = min(340, max(48, ceil(measured.height) + 22))
         let cardH = headerH + bodyH + 10
         let pad: CGFloat = 18
         let stageW = cardW + pad * 2
