@@ -246,6 +246,22 @@ test('paste_result propagates clipboard fallback mode so caller can show zero-lo
   assert.deepEqual(outcomes, [{ mode: 'clipboard' }])
 })
 
+test('ptt_audio forwards selectionDirect flag when user long-presses hotkey with selected text', async t => {
+  const received = []
+  const { children: [p] } = fixture(t, { overrides: {
+    beginWidgetCapture() { return 'hold-sel' },
+    async submitAudioBuffer(id, pcm, format, live, paste, tail, opts) {
+      received.push({ id, selectedText: live?.selectedText, opts })
+    },
+  } })
+  await until(() => p.messages.length === 3)
+  p.send(frame('ptt_start', { intent: 'dictation' }) + frame('ptt_audio', {
+    sampleRate: 16000, pcmBase64: 'AQI=', selectionDirect: true, context: { pid: 88, selectedText: '旧文本' },
+  }))
+  await until(() => received.length === 1)
+  assert.deepEqual(received, [{ id: 'hold-sel', selectedText: '旧文本', opts: { selectionDirect: true } }])
+})
+
 test('auto-release is bound to the native hold, never submits twice and ignores manual-first release, stale ids and approvals', async t => {
   const submitted = [], finishing = Promise.withResolvers()
   const { ctx, children: [p], calls, warnings } = fixture(t, { overrides: {

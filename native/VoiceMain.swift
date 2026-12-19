@@ -17,6 +17,7 @@ import IOKit.hidsystem
     private var directivePhase: DirectivePhase = .none
     private var directiveTimer: Timer?
     private var directiveText = ""
+    private var directiveSelectionRewrite = false
     private var lastAutoFinishAt: TimeInterval = 0
     private var pressedAt: TimeInterval = 0
     private var screenContext = true
@@ -241,6 +242,7 @@ import IOKit.hidsystem
                 livePartial = ""
                 directivePhase = .none
                 directiveText = ""
+                directiveSelectionRewrite = false
             }
             if ["executing", "steering", "listening"].contains(state) { dictationFlow = false }
             else if ["polishing", "pasted", "copied"].contains(state) { dictationFlow = true }
@@ -306,7 +308,9 @@ import IOKit.hidsystem
         case "preparing":
             barContent = (dictationHasSelection ? "选中改写 · 启动中…" : "启动中…", true)
         case "directive":
-            barContent = ("✦ 风格指令 · 说出要求，松开开始正文…", false)
+            barContent = (directiveSelectionRewrite
+                ? "✦ 选中改写 · 说出要求，松开立即改写…"
+                : "✦ 风格指令 · 说出要求，松开开始正文…", false)
         case "dictating":
             barContent = !livePartial.isEmpty ? ("\(dirBadge)\(livePartial)", false)
                 : (!dirBadge.isEmpty ? ("\(dirBadge)请说正文…", false)
@@ -402,6 +406,7 @@ import IOKit.hidsystem
         directiveTimer = nil
         directivePhase = .none
         directiveText = ""
+        directiveSelectionRewrite = false
         capture.suppressChunks = false
         historyPanel.dismiss()
         livePartial = ""
@@ -425,7 +430,7 @@ import IOKit.hidsystem
         if source != nil { refreshWarmth() }
     }
 
-    private func release(_ from: String) {
+    private func release(_ from: String, selectionDirect: Bool = false) {
         guard source == from, !releasing else { return }
         releasing = true
         toggleLatched = false
@@ -441,23 +446,27 @@ import IOKit.hidsystem
             source = nil
             let snapshot = context?.value.message
             context = nil
-            if let result {
+            let silentDirect = selectionDirect && cancelEmptyDirective && (result == nil || !Self.hasSpeechEnergy(result!.full))
+            if let result, !silentDirect {
                 state = "transcribing"
                 var event: [String: Any] = ["type": "ptt_audio", "pcmBase64": result.full.base64EncodedString(),
                                             "durationMs": result.full.count / 32, "sampleRate": 16000]
                 if !result.tail.isEmpty { event["tailPcmBase64"] = result.tail.base64EncodedString() }
+                if selectionDirect { event["selectionDirect"] = true }
                 event["context"] = snapshot
                 send(event)
             } else {
+                if silentDirect { sound.play(.cancel) }
                 livePartial = ""
                 directivePhase = .none
                 directiveText = ""
+                directiveSelectionRewrite = false
                 dictationFlow = false
                 state = "idle"
-                send(["type": "ptt_cancel", "reason": "too_short"])
+                send(["type": "ptt_cancel", "reason": silentDirect ? "empty_directive" : "too_short"])
             }
             refreshWarmth()
-            render(immediateHide: result == nil)
+            render(immediateHide: result == nil || silentDirect)
         }
     }
 
@@ -470,6 +479,7 @@ import IOKit.hidsystem
         directiveTimer = nil
         directivePhase = .none
         directiveText = ""
+        directiveSelectionRewrite = false
         capture.suppressChunks = false
         livePartial = ""
         dictationFlow = false
@@ -622,6 +632,9 @@ import IOKit.hidsystem
             directiveTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, self.source == key, !self.releasing, self.directivePhase == .pending else { return }
+                    let hasSel = self.dictationHasSelection
+                        || !(self.context?.value.selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                    self.directiveSelectionRewrite = hasSel
                     self.directivePhase = .recording
                     self.capture.suppressChunks = true
                     self.sound.play(.directive)
@@ -665,6 +678,12 @@ import IOKit.hidsystem
         } else if directivePhase == .recording {
             directiveTimer?.invalidate()
             directiveTimer = nil
+            if directiveSelectionRewrite {
+                directivePhase = .none
+                directiveSelectionRewrite = false
+                release(key, selectionDirect: true)
+                return
+            }
             let dirPcm = capture.splitDirective()
             capture.suppressChunks = false
             if cancelEmptyDirective && !Self.hasSpeechEnergy(dirPcm) {

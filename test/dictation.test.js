@@ -161,3 +161,20 @@ test('per-turn Hold-to-Direct voice directive overrides polish settings and allo
   assert.equal(out.text, 'Could you help me check why the build pipeline is failing today?')
   assert.match(ctx.calls[0].system, /最高优先级.*英文输入/)
 })
+
+test('selectionDirect rewrites selected text with any natural instruction and never overwrites with raw command on failure', async () => {
+  const ctx = model('您好，方便今天下午一起确认一下方案吗？谢谢！')
+  // Even without matching rewriteRequest keywords and with dictationPolish off, selectionDirect rewrites selectedText.
+  const out = await dictate(ctx, '更有礼貌一点', {
+    appName: 'WeChat', windowTitle: 'Chat', screenLines: [], surroundingText: '', selectedText: '今天下午确认下方案',
+  }, { ...defaults, dictationPolish: false }, new AbortController().signal, {}, { selectionDirect: true })
+  assert.deepEqual(out, { text: '您好，方便今天下午一起确认一下方案吗？谢谢！', mode: 'rewrite' })
+  assert.equal(ctx.calls[0].payload.selectedText, '今天下午确认下方案')
+  assert.match(ctx.calls[0].system, /长按语音/)
+
+  // If LLM is unavailable or fails, selectionDirect returns failed: true instead of pasting the raw command.
+  const failed = await dictate({ get: () => undefined }, '更有礼貌一点', {
+    appName: 'WeChat', windowTitle: 'Chat', screenLines: [], surroundingText: '', selectedText: '今天下午确认下方案',
+  }, defaults, new AbortController().signal, {}, { selectionDirect: true })
+  assert.deepEqual(failed, { text: '', mode: 'rewrite', failed: true })
+})
