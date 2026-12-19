@@ -152,7 +152,7 @@ test('emergency Stop prevents a reviewed transcript from being queued after a pe
 
 test('voice IME settings validate bindings, privacy fields and gracefully ignore legacy routing keys', () => {
   assert.deepEqual(validateSettings({}), {
-    ...defaults, pttHotkey: 'f5', triggerMode: 'toggle', holdDirective: true, historyHotkey: 'option+h',
+    ...defaults, pttHotkey: 'f5', triggerMode: 'toggle', holdDirective: true, cancelEmptyDirective: true, historyHotkey: 'double_f5',
     screenContext: true, dictationPolish: true, selectionRewrite: true,
   })
   // Legacy keys from older cordis.patch.yml files are silently ignored on upgrade.

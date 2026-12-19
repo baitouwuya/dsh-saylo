@@ -9,11 +9,14 @@ import IOKit.hidsystem
     private var hotkey = "off", secondary = "off", secondaryAction = "agent", inputMode = "dictation", triggerMode = "hold", secondaryTriggerMode = "hold"
     private var holdDirective = true
     private var cancelEmptyDirective = true
-    private var historyHotkey = "option+h"
+    private var historyHotkey = "double_f5"
     private var toggleLatched = false
     private var releasing = false
     private var swallowEscapeUp = false
+    private var swallowDoubleTapUp = false
     private var readyCuePlayed = false
+    private var readyCueTimer: Timer?
+    private var lastStandaloneF5At: TimeInterval = 0
     private var directivePhase: DirectivePhase = .none
     private var directiveTimer: Timer?
     private var directiveText = ""
@@ -143,7 +146,7 @@ import IOKit.hidsystem
             sound.enabled = msg["soundCues"] as? Bool ?? true
             holdDirective = msg["holdDirective"] as? Bool ?? true
             cancelEmptyDirective = msg["cancelEmptyDirective"] as? Bool ?? true
-            let nextHistoryKey = enabled ? msg["historyHotkey"] as? String ?? "option+h" : "off"
+            let nextHistoryKey = enabled ? msg["historyHotkey"] as? String ?? "double_f5" : "off"
             let aec = msg["hardwareAec"] as? Bool ?? false
             capture.setHardwareAec(aec)
             if next != hotkey || second != secondary || nextHistoryKey != historyHotkey || !enabled {
@@ -402,6 +405,8 @@ import IOKit.hidsystem
         source = from
         toggleLatched = latched
         readyCuePlayed = false
+        readyCueTimer?.invalidate()
+        readyCueTimer = nil
         directiveTimer?.invalidate()
         directiveTimer = nil
         directivePhase = .none
@@ -420,8 +425,19 @@ import IOKit.hidsystem
         // Render the floating capsule immediately before IPC/CoreAudio work so wake-up feels instant.
         render()
         if capture.isReady {
-            readyCuePlayed = true
-            sound.play(.ready)
+            if historyHotkey == "double_f5" && from == "f5" {
+                // Defer ready earcon slightly so a rapid double-tap F5 opens History silently with zero beep.
+                readyCueTimer = Timer.scheduledTimer(withTimeInterval: 0.24, repeats: false) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, self.source == from, !self.releasing, !self.readyCuePlayed, self.directivePhase != .recording else { return }
+                        self.readyCuePlayed = true
+                        self.sound.play(.ready)
+                    }
+                }
+            } else {
+                readyCuePlayed = true
+                sound.play(.ready)
+            }
         }
         var event = ["type": "ptt_start", "source": from, "intent": intent, "holdId": capture.holdID.uuidString]
         event["requestId"] = approval?.id
@@ -434,6 +450,8 @@ import IOKit.hidsystem
         guard source == from, !releasing else { return }
         releasing = true
         toggleLatched = false
+        readyCueTimer?.invalidate()
+        readyCueTimer = nil
         directiveTimer?.invalidate()
         directiveTimer = nil
         capture.suppressChunks = false
@@ -475,6 +493,8 @@ import IOKit.hidsystem
         releasing = false
         toggleLatched = false
         readyCuePlayed = false
+        readyCueTimer?.invalidate()
+        readyCueTimer = nil
         directiveTimer?.invalidate()
         directiveTimer = nil
         directivePhase = .none
@@ -510,6 +530,8 @@ import IOKit.hidsystem
             releasing = false
             toggleLatched = false
             readyCuePlayed = false
+            readyCueTimer?.invalidate()
+            readyCueTimer = nil
             directiveTimer?.invalidate()
             directiveTimer = nil
             directivePhase = .none
@@ -618,6 +640,13 @@ import IOKit.hidsystem
 
     private func handleTriggerDown(_ key: String) {
         if source == key {
+            let now = ProcessInfo.processInfo.systemUptime
+            if key == "f5" && historyHotkey == "double_f5" && directivePhase == .none && (now - pressedAt) < 0.42 {
+                swallowDoubleTapUp = true
+                cancel("double_tap")
+                toggleHistoryPanel()
+                return
+            }
             if toggleLatched || modeFor(key) == "toggle" { release(key) }
             return
         }
@@ -747,6 +776,11 @@ import IOKit.hidsystem
                     swallowEscapeUp = true
                     return true
                 }
+                if isF5Code(code) && mods.isEmpty && !event.isARepeat {
+                    historyPanel.dismiss()
+                    swallowDoubleTapUp = true
+                    return true
+                }
                 if code == 126 { historyPanel.move(-1); return true }
                 if code == 125 { historyPanel.move(1); return true }
                 if code == 36 || code == 76 { historyPanel.pickSelected(); return true }
@@ -759,13 +793,32 @@ import IOKit.hidsystem
                 swallowEscapeUp = false
                 return true
             }
+            if event.type == .keyUp && isF5Code(code) && swallowDoubleTapUp {
+                swallowDoubleTapUp = false
+                return true
+            }
         }
 
-        // Toggle History Quick-Paste Picker (Option+H or Option+V)
-        if event.type == .keyDown && !event.isARepeat && mods == .option {
-            if (historyHotkey == "option+h" && code == 4) || (historyHotkey == "option+v" && code == 9) {
+        if event.type == .keyUp && isF5Code(code) && swallowDoubleTapUp {
+            swallowDoubleTapUp = false
+            return true
+        }
+
+        // Toggle History Quick-Paste Picker (Option+H, Option+V, or standalone Double-Tap F5)
+        if event.type == .keyDown && !event.isARepeat {
+            if mods == .option && ((historyHotkey == "option+h" && code == 4) || (historyHotkey == "option+v" && code == 9)) {
                 toggleHistoryPanel()
                 return true
+            }
+            if historyHotkey == "double_f5" && ![hotkey, secondary].contains("f5") && isF5Code(code) && mods.isEmpty {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastStandaloneF5At < 0.42 {
+                    lastStandaloneF5At = 0
+                    toggleHistoryPanel()
+                    return true
+                }
+                lastStandaloneF5At = now
+                return false
             }
         }
 
