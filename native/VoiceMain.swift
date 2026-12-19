@@ -6,6 +6,8 @@ import IOKit.hidsystem
     private var keyTap: CFMachPort?
     private var hotkey = "off", secondary = "off", secondaryAction = "agent", inputMode = "smart", triggerMode = "hold", secondaryTriggerMode = "hold"
     private var toggleLatched = false
+    private var releasing = false
+    private var lastAutoFinishAt: TimeInterval = 0
     private var pressedAt: TimeInterval = 0
     private var screenContext = true
     private var intent = "auto"
@@ -55,7 +57,11 @@ import IOKit.hidsystem
             if let ctx = self.context?.value.message { event["context"] = ctx }
             self.send(event)
         }
-        capture.onLimit = { [weak self] in self?.cancel("time_limit") }
+        capture.onLimit = { [weak self] in
+            guard let self, let active = self.source else { return }
+            self.lastAutoFinishAt = ProcessInfo.processInfo.systemUptime
+            self.release(active)
+        }
         send(["type": "ready", "pid": ProcessInfo.processInfo.processIdentifier,
               "accessibility": AXIsProcessTrusted(), "micStatus": VoiceCapture.micStatus])
         DispatchQueue.global().async {
@@ -153,6 +159,7 @@ import IOKit.hidsystem
         case "auto_release":
             // Escape and another key-down can cross an in-flight IPC command.
             if let active = source, approval == nil, msg["holdId"] as? String == capture.holdID.uuidString {
+                lastAutoFinishAt = ProcessInfo.processInfo.systemUptime
                 release(active)
             }
         case "partial_transcript":
@@ -213,8 +220,8 @@ import IOKit.hidsystem
         } else if ["polishing", "pasted"].contains(state) {
             dictationFlow = true
         }
-        let preparing = source != nil && !capture.isReady
-        let effective = source == nil ? state : preparing ? "preparing" : dictating ? "dictating" : "listening"
+        let preparing = source != nil && !releasing && !capture.isReady
+        let effective = source == nil ? state : releasing ? "transcribing" : preparing ? "preparing" : dictating ? "dictating" : "listening"
         let useDictationBar = approval == nil && feedback == nil && (dictationFlow || ["dictating", "polishing", "pasted"].contains(effective))
         let barContent: (String, Bool)
         switch effective {
@@ -302,10 +309,11 @@ import IOKit.hidsystem
         }
     }
 
-    private func begin(_ from: String) {
-        guard enabled, NSScreen.main != nil, source == nil, !["listening", "dictating", "transcribing", "polishing"].contains(state) else { return }
+    private func begin(_ from: String, latched: Bool = false) {
+        guard enabled, NSScreen.main != nil, source == nil, !releasing, !["listening", "dictating", "transcribing", "polishing"].contains(state) else { return }
         if approval != nil && !voiceApproval { return }
         source = from
+        toggleLatched = latched
         livePartial = ""
         dictationHasSelection = false
         intent = from == secondary ? secondaryAction : inputMode == "smart" ? "auto" : inputMode
@@ -324,11 +332,15 @@ import IOKit.hidsystem
     }
 
     private func release(_ from: String) {
-        guard source == from else { return }
+        guard source == from, !releasing else { return }
+        releasing = true
         toggleLatched = false
         startCooldown()
+        // Switch immediately to transcribing UI so the user gets 0ms confirmation that F5 stopped capture.
+        render()
         capture.release { [weak self] result in
             guard let self else { return }
+            releasing = false
             source = nil
             let snapshot = context?.value.message
             context = nil
@@ -352,6 +364,7 @@ import IOKit.hidsystem
 
     private func cancel(_ reason: String, notify: Bool = true) {
         guard source != nil else { return }
+        releasing = false
         toggleLatched = false
         livePartial = ""
         dictationFlow = false
@@ -419,14 +432,14 @@ import IOKit.hidsystem
     }
 
     private func handleTriggerDown(_ key: String) {
-        if source == key && toggleLatched {
-            release(key)
+        if source == key {
+            if toggleLatched || modeFor(key) == "toggle" { release(key) }
             return
         }
-        guard source == nil else { return }
+        guard source == nil, !releasing else { return }
+        if ProcessInfo.processInfo.systemUptime - lastAutoFinishAt < 0.8 { return }
         pressedAt = ProcessInfo.processInfo.systemUptime
-        toggleLatched = modeFor(key) == "toggle"
-        begin(key)
+        begin(key, latched: modeFor(key) == "toggle")
     }
 
     private func handleTriggerUp(_ key: String) {

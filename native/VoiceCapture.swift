@@ -26,7 +26,7 @@ final class VoicePCM: @unchecked Sendable {
             head = (head + n) % Self.historyBytes
             used = min(Self.historyBytes, used + n)
             if recording != nil {
-                let space = 1_920_000 - recording!.count
+                let space = 3_840_000 - recording!.count
                 recording!.append(bytes.prefix(space))
             }
         }
@@ -133,7 +133,7 @@ private final class ReadyLatch: @unchecked Sendable {
         let clock = Timer(timeInterval: 1 / 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let press = self.press else { return }
-                if ProcessInfo.processInfo.systemUptime - press >= 60 { self.onLimit() }
+                if ProcessInfo.processInfo.systemUptime - press >= 120 { self.onLimit() }
                 else {
                     self.onLevel(self.samples.level)
                     if self.tail == nil, let chunk = self.samples.drainChunk() {
