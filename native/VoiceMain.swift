@@ -21,6 +21,7 @@ import IOKit.hidsystem
     private var directiveTimer: Timer?
     private var directiveText = ""
     private var directiveSelectionRewrite = false
+    private var directiveReadOnlySelection = false
     private var probedSelectedText = ""
     private var lastAutoFinishAt: TimeInterval = 0
     private var pressedAt: TimeInterval = 0
@@ -187,6 +188,21 @@ import IOKit.hidsystem
             directiveText = text
             directivePhase = text.isEmpty ? .none : .active
             render()
+        case "island_result":
+            let title = (msg["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = (msg["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            hideTimer?.invalidate()
+            hideTimer = nil
+            wasActive = false
+            state = "idle"
+            dictationFlow = false
+            directivePhase = .none
+            directiveText = ""
+            directiveSelectionRewrite = false
+            directiveReadOnlySelection = false
+            sound.play(.done)
+            panel.showResultCard(title: title.isEmpty ? "声落处理结果" : title, text: text)
         case "paste_text":
             guard let id = msg["id"] as? String, let text = msg["text"] as? String, !text.isEmpty else {
                 return send(["type": "error", "code": "protocol_error", "message": "Invalid paste command"])
@@ -247,8 +263,11 @@ import IOKit.hidsystem
                 directivePhase = .none
                 directiveText = ""
                 directiveSelectionRewrite = false
+                directiveReadOnlySelection = false
                 probedSelectedText = ""
             }
+            // Do not let an idle status immediately collapse an open Dynamic Island Result Card.
+            if panel.isShowingResultCard && source == nil && state == "idle" && problem.isEmpty { return }
             if ["executing", "steering", "listening"].contains(state) { dictationFlow = false }
             else if ["polishing", "pasted", "copied"].contains(state) { dictationFlow = true }
             if ["pasted", "copied"].contains(state) && !["pasted", "copied"].contains(prevState) {
@@ -323,7 +342,7 @@ import IOKit.hidsystem
             barContent = (dictationHasSelection ? "选中改写 · 启动中…" : "启动中…", true)
         case "directive":
             barContent = (directiveSelectionRewrite
-                ? "✦ 选中改写 · 说出要求，松开立即改写…"
+                ? (directiveReadOnlySelection ? "✦ 划词处理 · 说出要求，松开显示结果…" : "✦ 选中改写 · 说出要求，松开立即改写…")
                 : "✦ 风格指令 · 说出要求，松开开始正文…", false)
         case "dictating":
             barContent = !livePartial.isEmpty ? (livePartial, false)
@@ -423,9 +442,11 @@ import IOKit.hidsystem
         directivePhase = .none
         directiveText = ""
         directiveSelectionRewrite = false
+        directiveReadOnlySelection = false
         probedSelectedText = ""
         capture.suppressChunks = false
         historyPanel.dismiss()
+        panel.dismissResultCard()
         livePartial = ""
         dictationHasSelection = false
         intent = from == secondary ? secondaryAction : inputMode == "smart" ? "auto" : inputMode
@@ -480,7 +501,6 @@ import IOKit.hidsystem
                 let existing = (snap["selectedText"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if existing.isEmpty {
                     snap["selectedText"] = probedSelectedText
-                    snap["isEditableText"] = true
                 }
                 snapshot = snap
             }
@@ -686,8 +706,10 @@ import IOKit.hidsystem
                     guard let self, self.source == key, !self.releasing, self.directivePhase == .pending else { return }
                     let liveCtx = self.context?.value
                     let axSel = (liveCtx?.selectedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let editable = liveCtx?.isEditableText == true
                     self.probedSelectedText = ""
                     self.directiveSelectionRewrite = !axSel.isEmpty
+                    self.directiveReadOnlySelection = !axSel.isEmpty && !editable
                     self.directivePhase = .recording
                     self.capture.suppressChunks = true
                     self.sound.play(.directive)
@@ -702,6 +724,7 @@ import IOKit.hidsystem
                                   self.directivePhase == .recording, let selected, !selected.isEmpty else { return }
                             self.probedSelectedText = selected
                             self.directiveSelectionRewrite = true
+                            self.directiveReadOnlySelection = self.context?.value.isEditableText != true
                             self.dictationHasSelection = true
                             self.render()
                         }
@@ -804,6 +827,19 @@ import IOKit.hidsystem
     private func key(_ event: NSEvent) -> Bool {
         let code = event.keyCode, flags = event.modifierFlags
         let mods = flags.intersection([.command, .control, .shift, .option])
+
+        // Dismiss Dynamic Island Result Card cleanly on Escape without leaking Escape to active app.
+        if panel.isShowingResultCard {
+            if event.type == .keyDown && code == 53 {
+                panel.dismissResultCard()
+                swallowEscapeUp = true
+                return true
+            }
+            if event.type == .keyUp && code == 53 && swallowEscapeUp {
+                swallowEscapeUp = false
+                return true
+            }
+        }
 
         // Global History Quick-Paste Picker key interception when visible.
         if historyPanel.isVisible {

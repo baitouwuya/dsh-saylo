@@ -248,7 +248,7 @@ test('paste_result propagates clipboard fallback mode so caller can show zero-lo
 
 test('ptt_audio forwards selectionDirect flag when user long-presses hotkey with selected text', async t => {
   const received = []
-  const { children: [p] } = fixture(t, { overrides: {
+  const { ctx, children: [p] } = fixture(t, { overrides: {
     beginWidgetCapture() { return 'hold-sel' },
     async submitAudioBuffer(id, pcm, format, live, paste, tail, opts) {
       received.push({ id, selectedText: live?.selectedText, opts })
@@ -260,6 +260,9 @@ test('ptt_audio forwards selectionDirect flag when user long-presses hotkey with
   }))
   await until(() => received.length === 1)
   assert.deepEqual(received, [{ id: 'hold-sel', selectedText: '旧文本', opts: { selectionDirect: true } }])
+  ctx.emit('voice-enhance/island-result', { title: '翻译成英文', text: 'Old text' })
+  await until(() => p.messages.at(-1)?.type === 'island_result')
+  assert.deepEqual(p.messages.at(-1), { type: 'island_result', title: '翻译成英文', text: 'Old text' })
 })
 
 test('auto-release is bound to the native hold, never submits twice and ignores manual-first release, stale ids and approvals', async t => {

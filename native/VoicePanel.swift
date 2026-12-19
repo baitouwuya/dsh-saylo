@@ -183,7 +183,7 @@ private final class PassthroughView: NSView {
 }
 
 @MainActor final class VoicePanel: NSPanel {
-    private enum Mode { case assistant, dictationBar }
+    private enum Mode { case assistant, dictationBar, resultCard }
     private static let barActiveHeight: CGFloat = 34
     private static let barPreparingHeight: CGFloat = 28
     private static let barMinWidth: CGFloat = 108
@@ -217,6 +217,24 @@ private final class PassthroughView: NSView {
     private let badgeTint = NSView(frame: .zero)
     private let badgeIcon = NSImageView(frame: NSRect(x: 9, y: 9, width: 14, height: 14))
     private let badgeLabel = CapsuleLabel(labelWithString: "")
+
+    // Expanded Dynamic Island Result Card for read-only selection transformations (translate/summarize/explain).
+    private let resultShadow = NSView(frame: .zero)
+    private let resultGlass = NSVisualEffectView(frame: .zero)
+    private let resultTint = NSView(frame: .zero)
+    private let resultIcon = NSImageView(frame: .zero)
+    private let resultTitle = CapsuleLabel(labelWithString: "")
+    private let resultDivider = NSView(frame: .zero)
+    private let resultCopyBtn = PressTarget(frame: .zero)
+    private let resultCopyLabel = CapsuleLabel(labelWithString: "复制")
+    private let resultCloseBtn = PressTarget(frame: .zero)
+    private let resultScroll = NSScrollView(frame: .zero)
+    private let resultTextView = NSTextView(frame: .zero)
+    private var resultFullText = ""
+    private var resultCopyResetTimer: Timer?
+    private var resultOutsideMonitor: Any?
+
+    var isShowingResultCard: Bool { mode == .resultCard && isVisible }
 
     private var mode: Mode = .assistant
     private var assistantOrigin: NSPoint?
@@ -385,12 +403,211 @@ private final class PassthroughView: NSView {
 
         root.addSubview(badgeShadow)
         root.addSubview(barShadow)
+
+        // Expanded Dynamic Island Result Card for read-only highlighted text.
+        resultShadow.isHidden = true
+        resultShadow.wantsLayer = true
+        resultShadow.shadow = {
+            let s = NSShadow()
+            s.shadowColor = NSColor.black.withAlphaComponent(0.48)
+            s.shadowBlurRadius = 18
+            s.shadowOffset = NSSize(width: 0, height: -5)
+            return s
+        }()
+
+        resultGlass.appearance = NSAppearance(named: .darkAqua)
+        resultGlass.material = .hudWindow
+        resultGlass.blendingMode = .behindWindow
+        resultGlass.state = .active
+        resultGlass.wantsLayer = true
+        resultGlass.layer?.cornerRadius = 18
+        resultGlass.layer?.masksToBounds = true
+        resultGlass.layer?.borderWidth = 1.25
+        resultGlass.layer?.borderColor = NSColor.systemMint.withAlphaComponent(0.55).cgColor
+        resultShadow.addSubview(resultGlass)
+
+        resultTint.wantsLayer = true
+        resultTint.autoresizingMask = [.width, .height]
+        resultTint.layer?.backgroundColor = NSColor.systemMint.withAlphaComponent(0.06).cgColor
+        resultGlass.addSubview(resultTint)
+
+        resultIcon.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "结果")
+        resultIcon.symbolConfiguration = .init(pointSize: 12.5, weight: .semibold)
+        resultIcon.contentTintColor = NSColor.systemMint
+        resultGlass.addSubview(resultIcon)
+
+        resultTitle.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        resultTitle.textColor = NSColor.white.withAlphaComponent(0.95)
+        resultTitle.lineBreakMode = .byTruncatingTail
+        resultTitle.maximumNumberOfLines = 1
+        resultGlass.addSubview(resultTitle)
+
+        resultCopyBtn.wantsLayer = true
+        resultCopyBtn.layer?.cornerRadius = 11
+        resultCopyBtn.layer?.backgroundColor = NSColor.systemMint.withAlphaComponent(0.18).cgColor
+        resultCopyBtn.layer?.borderWidth = 1
+        resultCopyBtn.layer?.borderColor = NSColor.systemMint.withAlphaComponent(0.45).cgColor
+        resultCopyLabel.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        resultCopyLabel.textColor = NSColor.systemMint.blended(withFraction: 0.35, of: .white) ?? .white
+        resultCopyLabel.alignment = .center
+        resultCopyBtn.addSubview(resultCopyLabel)
+        resultCopyBtn.down = { [weak self] in self?.copyResultText() }
+        resultGlass.addSubview(resultCopyBtn)
+
+        let closeIcon = NSImageView(frame: NSRect(x: 4, y: 4, width: 16, height: 16))
+        closeIcon.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "关闭")
+        closeIcon.symbolConfiguration = .init(pointSize: 14, weight: .medium)
+        closeIcon.contentTintColor = NSColor.white.withAlphaComponent(0.55)
+        resultCloseBtn.toolTip = "关闭 · Esc"
+        resultCloseBtn.addSubview(closeIcon)
+        resultCloseBtn.down = { [weak self] in self?.dismissResultCard() }
+        resultGlass.addSubview(resultCloseBtn)
+
+        resultDivider.wantsLayer = true
+        resultDivider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        resultGlass.addSubview(resultDivider)
+
+        resultScroll.drawsBackground = false
+        resultScroll.borderType = .noBorder
+        resultScroll.hasVerticalScroller = true
+        resultScroll.autohidesScrollers = true
+        resultScroll.scrollerStyle = .overlay
+        resultTextView.drawsBackground = false
+        resultTextView.isEditable = false
+        resultTextView.isSelectable = true
+        resultTextView.textColor = NSColor.white.withAlphaComponent(0.95)
+        resultTextView.font = .systemFont(ofSize: 13.5, weight: .regular)
+        resultTextView.textContainerInset = NSSize(width: 2, height: 4)
+        resultTextView.isVerticallyResizable = true
+        resultTextView.isHorizontallyResizable = false
+        resultTextView.textContainer?.widthTracksTextView = true
+        resultScroll.documentView = resultTextView
+        resultGlass.addSubview(resultScroll)
+
+        root.addSubview(resultShadow)
+    }
+
+    private func removeResultOutsideMonitor() {
+        if let monitor = resultOutsideMonitor {
+            NSEvent.removeMonitor(monitor)
+            resultOutsideMonitor = nil
+        }
+    }
+
+    private func copyResultText() {
+        guard !resultFullText.isEmpty else { return }
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.setString(resultFullText, forType: .string)
+        resultCopyLabel.stringValue = "✓ 已复制"
+        resultCopyResetTimer?.invalidate()
+        resultCopyResetTimer = Timer.scheduledTimer(withTimeInterval: 1.4, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.resultCopyLabel.stringValue = "复制" }
+        }
+    }
+
+    func dismissResultCard() {
+        removeResultOutsideMonitor()
+        resultCopyResetTimer?.invalidate()
+        resultCopyResetTimer = nil
+        guard mode == .resultCard else { return }
+        resultShadow.isHidden = true
+        if isVisible { orderOut(nil) }
+    }
+
+    func showResultCard(title: String, text: String) {
+        let activeScreen = barScreen ?? NSScreen.main ?? NSScreen.screens.first
+        guard let visible = activeScreen?.visibleFrame else { return }
+        animation?.invalidate()
+        animation = nil
+        removeResultOutsideMonitor()
+
+        mode = .resultCard
+        resultFullText = text
+        resultCopyResetTimer?.invalidate()
+        resultCopyLabel.stringValue = "复制"
+        assistantGlass.isHidden = true
+        barShadow.isHidden = true
+        badgeShadow.isHidden = true
+        resultShadow.isHidden = false
+        hasShadow = false
+        isMovableByWindowBackground = false
+
+        let cardW: CGFloat = min(500, max(320, floor(visible.width * 0.44)))
+        let textInsetW = cardW - 36
+        let font = NSFont.systemFont(ofSize: 13.5, weight: .regular)
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 4.5
+        let attr = NSAttributedString(string: text, attributes: [
+            .font: font,
+            .foregroundColor: NSColor.white.withAlphaComponent(0.95),
+            .paragraphStyle: para,
+        ])
+        let measured = attr.boundingRect(with: NSSize(width: textInsetW - 8, height: 1200),
+                                         options: [.usesLineFragmentOrigin, .usesFontLeading])
+        let headerH: CGFloat = 40
+        let bodyH = min(260, max(44, ceil(measured.height) + 18))
+        let cardH = headerH + bodyH + 10
+        let pad: CGFloat = 18
+        let stageW = cardW + pad * 2
+        let stageH = cardH + Self.barTopMargin + pad
+        let stageRect = NSRect(
+            x: round(visible.midX - stageW / 2),
+            y: round(visible.maxY - stageH),
+            width: stageW,
+            height: stageH
+        )
+        setFrame(stageRect, display: true, animate: false)
+
+        let cardRect = NSRect(x: pad, y: pad, width: cardW, height: cardH)
+        resultShadow.frame = cardRect
+        resultGlass.frame = NSRect(origin: .zero, size: cardRect.size)
+        resultTint.frame = resultGlass.bounds
+        resultIcon.frame = NSRect(x: 14, y: cardH - 27, width: 15, height: 15)
+        resultCloseBtn.frame = NSRect(x: cardW - 34, y: cardH - 32, width: 24, height: 24)
+        resultCopyBtn.frame = NSRect(x: cardW - 102, y: cardH - 31, width: 60, height: 22)
+        resultCopyLabel.frame = NSRect(x: 0, y: 3, width: 60, height: 16)
+        resultTitle.frame = NSRect(x: 34, y: cardH - 28, width: max(80, cardW - 144), height: 17)
+        resultTitle.stringValue = title
+        resultDivider.frame = NSRect(x: 14, y: cardH - headerH, width: cardW - 28, height: 1)
+        resultScroll.frame = NSRect(x: 14, y: 10, width: cardW - 28, height: bodyH - 4)
+        resultTextView.frame = NSRect(x: 0, y: 0, width: cardW - 28, height: bodyH - 4)
+        resultTextView.textStorage?.setAttributedString(attr)
+        resultTextView.scrollToBeginningOfDocument(nil)
+
+        let targetY = resultShadow.frame.origin.y
+        resultShadow.frame.origin.y = targetY + 10
+        alphaValue = 0
+        orderFrontRegardless()
+        displayIfNeeded()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.20
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            animator().alphaValue = 1
+            resultShadow.animator().frame.origin.y = targetY
+        }
+
+        resultOutsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, self.isShowingResultCard else { return }
+                let cardInScreen = NSRect(
+                    x: self.frame.origin.x + self.resultShadow.frame.origin.x,
+                    y: self.frame.origin.y + self.resultShadow.frame.origin.y,
+                    width: self.resultShadow.frame.width,
+                    height: self.resultShadow.frame.height
+                )
+                if !cardInScreen.contains(NSEvent.mouseLocation) {
+                    self.dismissResultCard()
+                }
+            }
+        }
     }
 
     func show(_ visible: Bool) {
         if !visible {
             animation?.invalidate()
             animation = nil
+            removeResultOutsideMonitor()
             barScreen = nil
             lastBarDisplay = ""
             lastBadgeDisplay = ""
@@ -398,6 +615,7 @@ private final class PassthroughView: NSView {
             targetBadgeWidth = 0
             badgeWidthVel = 0
             badgeShadow.isHidden = true
+            resultShadow.isHidden = true
             orderOut(nil)
             return
         }
@@ -521,9 +739,11 @@ private final class PassthroughView: NSView {
     private func switchToAssistant() {
         guard mode != .assistant else { return }
         mode = .assistant
+        removeResultOutsideMonitor()
         barScreen = nil
         barShadow.isHidden = true
         badgeShadow.isHidden = true
+        resultShadow.isHidden = true
         assistantGlass.isHidden = false
         hasShadow = true
         isMovableByWindowBackground = true
@@ -587,9 +807,11 @@ private final class PassthroughView: NSView {
         )
 
         if entering {
-            if displayed == nil { assistantOrigin = frame.origin }
+            if displayed == nil && mode == .assistant { assistantOrigin = frame.origin }
+            removeResultOutsideMonitor()
             mode = .dictationBar
             assistantGlass.isHidden = true
+            resultShadow.isHidden = true
             barShadow.isHidden = false
             hasShadow = false
             isMovableByWindowBackground = false

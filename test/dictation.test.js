@@ -177,4 +177,13 @@ test('selectionDirect rewrites selected text with any natural instruction and ne
     appName: 'WeChat', windowTitle: 'Chat', screenLines: [], surroundingText: '', selectedText: '今天下午确认下方案',
   }, defaults, new AbortController().signal, {}, { selectionDirect: true })
   assert.deepEqual(failed, { text: '', mode: 'rewrite', failed: true })
+
+  // Read-only selection display allows longer explanations/translations for short highlighted terms.
+  const expText = 'CAM++ 是一种高效的说话人嵌入提取模型，用于将人声编码为固定维度向量，实现高精度的机主声纹验证与过滤。'
+  const readOnlyCtx = model(expText)
+  const explained = await dictate(readOnlyCtx, '解释一下', {
+    appName: 'Safari', windowTitle: 'Docs', screenLines: [], surroundingText: '', selectedText: 'CAM++', isEditableText: false,
+  }, defaults, new AbortController().signal, {}, { selectionDirect: true, readOnlyDisplay: true })
+  assert.deepEqual(explained, { text: expText, mode: 'rewrite' })
+  assert.match(readOnlyCtx.calls[0].system, /不可编辑的只读文字/)
 })

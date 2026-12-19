@@ -101,14 +101,26 @@ struct WindowContext {
         let substatus = AXUIElementCopyAttributeValue(focus, kAXSubroleAttribute as CFString, &subrole)
         focusedSubrole = subrole as? String ?? ""
         isSecureField = role == "AXSecureTextField" || focusedSubrole == "AXSecureTextField"
-        isEditableText = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField"].contains(role)
         guard !isSecureField, [.success, .noValue, .attributeUnsupported].contains(substatus) else { return false }
         let range = attribute(focus, kAXSelectedTextRangeAttribute)
-        if !isEditableText {
-            var writable = DarwinBoolean(false), names: CFArray?
-            AXUIElementIsAttributeSettable(focus, kAXValueAttribute as CFString, &writable)
-            AXUIElementCopyAttributeNames(focus, &names)
-            isEditableText = writable.boolValue || range != nil || (names as? [String])?.contains(kAXSelectedTextRangeAttribute) == true
+        var valueWritable = DarwinBoolean(false)
+        var selWritable = DarwinBoolean(false)
+        let valStatus = AXUIElementIsAttributeSettable(focus, kAXValueAttribute as CFString, &valueWritable)
+        let selStatus = AXUIElementIsAttributeSettable(focus, kAXSelectedTextAttribute as CFString, &selWritable)
+        let hasEditableAncestor = attribute(focus, "AXEditableAncestor") != nil
+        let isWritable = (valStatus == .success && valueWritable.boolValue)
+            || (selStatus == .success && selWritable.boolValue)
+            || hasEditableAncestor
+        if ["AXTextField", "AXComboBox", "AXSearchField", "AXSecureTextField"].contains(role) {
+            isEditableText = true
+        } else if role == "AXTextArea" {
+            // Read-only rich text views (e.g. Mail body, Preview, chat replies) report AXTextArea
+            // with non-settable AXValue/AXSelectedText; real inputs report settable attributes.
+            isEditableText = isWritable || (valStatus == .attributeUnsupported && selStatus == .attributeUnsupported)
+        } else if ["AXStaticText", "AXWebArea", "AXGroup", "AXScrollArea", "AXLink", "AXHeading"].contains(role) {
+            isEditableText = isWritable
+        } else {
+            isEditableText = isWritable
         }
         if let selected = attribute(focus, kAXSelectedTextAttribute) as? String, !selected.isEmpty {
             selectedText = String(selected.prefix(1500))
