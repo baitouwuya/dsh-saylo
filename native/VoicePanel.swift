@@ -103,15 +103,18 @@ private final class MiniWave: NSView {
             return
         }
         if state == "preparing" {
-            // Distinct rotating amber loader arc so preparing is unmistakable from live listening.
+            // Distinct glowing rotating amber arc so preparing is unmistakable from live listening.
             let r: CGFloat = 6.5
-            NSColor.systemOrange.withAlphaComponent(0.22).setStroke()
+            let pulse = 0.5 + 0.5 * sin(time * 5.0)
+            NSColor.systemOrange.withAlphaComponent(0.16 + 0.12 * CGFloat(pulse)).setFill()
+            NSBezierPath(ovalIn: NSRect(x: center.x - 9, y: center.y - 9, width: 18, height: 18)).fill()
+            NSColor.systemOrange.withAlphaComponent(0.24).setStroke()
             let track = NSBezierPath(ovalIn: NSRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
             track.lineWidth = 2.0
             track.stroke()
-            let startDeg = CGFloat((time * 260).truncatingRemainder(dividingBy: 360))
+            let startDeg = CGFloat((time * 280).truncatingRemainder(dividingBy: 360))
             let arc = NSBezierPath()
-            arc.appendArc(withCenter: center, radius: r, startAngle: -startDeg, endAngle: -startDeg - 125, clockwise: true)
+            arc.appendArc(withCenter: center, radius: r, startAngle: -startDeg, endAngle: -startDeg - 135, clockwise: true)
             arc.lineWidth = 2.2
             arc.lineCapStyle = .round
             NSColor.systemOrange.setStroke()
@@ -120,6 +123,9 @@ private final class MiniWave: NSView {
         }
         let maxHeights: [CGFloat] = [9, 14, 17, 14, 9]
         let processing = state == "transcribing" || state == "polishing"
+        let auraColor: NSColor = processing ? .systemPurple : .systemMint
+        auraColor.withAlphaComponent(processing ? 0.16 : 0.14 + amplitude * 0.16).setFill()
+        NSBezierPath(ovalIn: NSRect(x: center.x - 9.5, y: center.y - 9.5, width: 19, height: 19)).fill()
         for i in 0..<5 {
             let phase = sin(time * (processing ? 6.5 : 4.2) - Double(i) * 0.85)
             let energy: CGFloat
@@ -190,8 +196,10 @@ private final class PassthroughView: NSView {
     private var barScreen: NSScreen?
     private var currentBarWidth: CGFloat = 108
     private var targetBarWidth: CGFloat = 108
+    private var barWidthVel: CGFloat = 0
     private var currentBarHeight: CGFloat = 34
     private var targetBarHeight: CGFloat = 34
+    private var barHeightVel: CGFloat = 0
     private var barHideCancel = false
     private var lastBarDisplay = ""
     private var approvalView: VoiceApprovalCard?
@@ -319,9 +327,22 @@ private final class PassthroughView: NSView {
             alphaValue = 0
             orderFrontRegardless()
             displayIfNeeded()
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.05
-                animator().alphaValue = 1
+            if mode == .dictationBar {
+                barWidthVel = 0
+                barHeightVel = 0
+                let startY = barShadow.frame.origin.y
+                barShadow.frame.origin.y = startY + 5
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.16
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    animator().alphaValue = 1
+                    barShadow.animator().frame.origin.y = startY
+                }
+            } else {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.08
+                    animator().alphaValue = 1
+                }
             }
         }
         if animation == nil {
@@ -342,15 +363,22 @@ private final class PassthroughView: NSView {
 
     private func tickDictationBar() {
         miniWave.tick()
+        // Critically-damped spring (k=260, c=32) for silky Apple Dynamic Island feel at zero extra CPU.
+        let dt: CGFloat = 1.0 / 60.0
+        let k: CGFloat = 260, c: CGFloat = 32
         let dw = targetBarWidth - currentBarWidth
         let dh = targetBarHeight - currentBarHeight
-        if abs(dw) > 0.35 || abs(dh) > 0.2 {
-            currentBarWidth += dw * 0.24
-            currentBarHeight += dh * 0.28
+        if abs(dw) > 0.15 || abs(barWidthVel) > 0.5 || abs(dh) > 0.15 || abs(barHeightVel) > 0.5 {
+            barWidthVel += (dw * k - barWidthVel * c) * dt
+            currentBarWidth += barWidthVel * dt
+            barHeightVel += (dh * k - barHeightVel * c) * dt
+            currentBarHeight += barHeightVel * dt
             layoutBarPill()
         } else if currentBarWidth != targetBarWidth || currentBarHeight != targetBarHeight {
             currentBarWidth = targetBarWidth
             currentBarHeight = targetBarHeight
+            barWidthVel = 0
+            barHeightVel = 0
             layoutBarPill()
         }
     }
@@ -530,6 +558,8 @@ private final class PassthroughView: NSView {
         if entering || !isVisible {
             currentBarWidth = targetBarWidth
             currentBarHeight = targetBarHeight
+            barWidthVel = 0
+            barHeightVel = 0
             layoutBarPill()
         }
     }
