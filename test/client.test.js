@@ -162,8 +162,13 @@ test('guided voiceprint enrollment displays reading prompt, records via click st
   const f = desktop()
   f.status.voiceprint = { voiceprintReady: true, enrolled: false, sampleCount: 0, engine: 'rust' }
   f.render(); await tick()
-  f.render().button('开始录制机主声纹').onClick()
   let view = f.render()
+  assert.equal(view.all.filter(x => x.props.role === 'tabpanel' && !x.props.hidden).length, 1)
+  view.button('声纹与降噪').onClick()
+  view = f.render()
+  assert.equal(view.button('声纹与降噪')['aria-selected'], true)
+  view.button('开始录制机主声纹').onClick()
+  view = f.render()
   assert.match(view.text, /朗读示例 1 \/ 3/)
   assert.match(view.text, /你好，今天天气很不错/)
 
