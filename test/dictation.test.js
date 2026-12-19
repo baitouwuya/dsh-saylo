@@ -102,3 +102,20 @@ test('AX secure fields strip selection, neighboring text and OCR before both STT
   assert.deepEqual(privateContext(live, false).screenLines, [])
   assert.deepEqual(privateContext({ ...live, isDshFrontmost: true }).screenLines, [])
 })
+
+test('polishLevel supports faithful (full wording retention), standard and concise modes', async () => {
+  const { validateSettings } = await import('../lib/settings.js')
+  assert.equal(validateSettings({ polishLevel: 'faithful' }).polishLevel, 'faithful')
+  assert.equal(validateSettings({ polishLevel: 'concise' }).polishLevel, 'concise')
+  assert.throws(() => validateSettings({ polishLevel: 'heavy' }), TypeError)
+
+  const ctxFaithful = model('我先试了方案A，发现延迟偏高，后来又改成了方案B')
+  const out = await run(ctxFaithful, '嗯我先试了方案A，然后发现延迟偏高，后来那个又改成了方案B', { appName: 'WeChat' }, { ...defaults, polishLevel: 'faithful' })
+  assert.equal(out.text, '我先试了方案A，发现延迟偏高，后来又改成了方案B')
+  assert.match(ctxFaithful.calls[0].system, /绝不概括.*删减句子/)
+  assert.doesNotMatch(ctxFaithful.calls[0].system, /简短自然/)
+
+  const ctxConcise = model('方案A延迟偏高，已改用方案B')
+  await run(ctxConcise, '嗯我先试了方案A，然后发现延迟偏高，后来那个又改成了方案B', { appName: 'Notes' }, { ...defaults, polishLevel: 'concise' })
+  assert.match(ctxConcise.calls[0].system, /精炼.*无冗余/)
+})
