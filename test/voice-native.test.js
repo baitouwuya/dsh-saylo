@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 
 test('native widget handshakes and applies every warm mode without requesting microphone access', { skip: process.platform !== 'darwin' }, () => {
   const modes = ['always', 'smart', 'off']
-  const options = { inputMode: 'smart', pttHotkey: 'right_option', secondaryHotkey: 'option+space', secondaryAction: 'dictation', screenContext: true }
+  const options = { inputMode: 'dictation', pttHotkey: 'f5', triggerMode: 'toggle', secondaryHotkey: 'option+space', secondaryAction: 'agent', screenContext: true }
   const commands = [...modes.map(micWarmMode => ({ type: 'settings', enabled: micWarmMode === 'off', floatingWidget: true, ...options, micWarmMode })), { type: 'approval', approval: {
     id: 'test', title: 'Test · no permission requested', detail: 'NDJSON fixture', options: [{ id: 'deny', label: '拒绝', role: 'deny' }],
   } }, { type: 'approval_feedback', requestId: 'test', message: 'Test' }, { type: 'approval', approval: null }, { type: 'quit' }]

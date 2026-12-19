@@ -64,7 +64,7 @@ test('native NDJSON handles split/coalesced frames, submits PCM once and forward
   const { ctx, children: [p], calls } = fixture(t)
   await until(() => p.messages.length === 3)
   assert.deepEqual(p.messages, [{ type: 'settings', enabled: true, floatingWidget: true, inputMode: 'smart', pttHotkey: 'right_option',
-    secondaryHotkey: 'option+space', secondaryAction: 'agent', screenContext: true, micWarmMode: 'smart', voiceApproval: true },
+    triggerMode: 'hold', secondaryHotkey: 'option+space', secondaryAction: 'agent', screenContext: true, micWarmMode: 'smart', voiceApproval: true },
     { type: 'status', state: 'idle' }, { type: 'approval', approval: null }])
   p.send(start.slice(0, 7))
   p.send(start.slice(7) + audio + audio + frame('focus_session'))

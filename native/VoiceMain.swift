@@ -4,7 +4,9 @@ import IOKit.hidsystem
 
 @main @MainActor final class VoiceMain: NSObject, NSApplicationDelegate {
     private var keyTap: CFMachPort?
-    private var hotkey = "off", secondary = "off", secondaryAction = "agent", inputMode = "smart"
+    private var hotkey = "off", secondary = "off", secondaryAction = "agent", inputMode = "smart", triggerMode = "hold"
+    private var toggleLatched = false
+    private var pressedAt: TimeInterval = 0
     private var screenContext = true
     private var intent = "auto"
     private var context: VoiceContext?
@@ -86,6 +88,11 @@ import IOKit.hidsystem
             if approval != nil && !voiceApproval { cancel("settings") }
             let next = enabled ? msg["pttHotkey"] as? String ?? "off" : "off"
             let second = enabled ? msg["secondaryHotkey"] as? String ?? "off" : "off"
+            let trig = msg["triggerMode"] as? String ?? "hold"
+            guard ["hold", "toggle", "hybrid"].contains(trig) else {
+                return send(["type": "error", "code": "protocol_error", "message": "Invalid triggerMode"])
+            }
+            triggerMode = trig
             secondaryAction = msg["secondaryAction"] as? String ?? "agent"
             inputMode = msg["inputMode"] as? String ?? "smart"
             screenContext = msg["screenContext"] as? Bool == true
@@ -97,7 +104,7 @@ import IOKit.hidsystem
             }
             refreshWarmth()
             render(immediateHide: true)
-            send(["type": "settings_applied", "micWarmMode": warmMode, "pttHotkey": hotkey,
+            send(["type": "settings_applied", "micWarmMode": warmMode, "pttHotkey": hotkey, "triggerMode": triggerMode,
                   "secondaryHotkey": secondary, "secondaryAction": secondaryAction, "inputMode": inputMode,
                   "screenContext": screenContext])
         case "paste_text":
@@ -155,7 +162,17 @@ import IOKit.hidsystem
     private func render(immediateHide: Bool = false) {
         guard NSScreen.main != nil else { return }
         let key = ["right_option": "右 ⌥", "option+space": "⌥ Space", "f5": "F5"][hotkey] ?? "光球"
-        let hint = !problem.isEmpty ? problem : transcript.isEmpty ? "按住 \(key) 说话" : transcript
+        let activeHint: String
+        if source != nil && toggleLatched {
+            activeHint = "再按 \(key) 结束并输入 · Esc 取消"
+        } else if !problem.isEmpty {
+            activeHint = problem
+        } else if transcript.isEmpty {
+            activeHint = triggerMode == "toggle" ? "点按 \(key) 开始输入" : "按住 \(key) 说话"
+        } else {
+            activeHint = transcript
+        }
+        let hint = activeHint
         let live = context?.value
         let dictating = context != nil && (intent == "dictation" || (intent == "auto" && live?.isDshFrontmost == false &&
             (live?.isEditableText == true || live?.selectedText.isEmpty == false)))
@@ -242,6 +259,7 @@ import IOKit.hidsystem
 
     private func release(_ from: String) {
         guard source == from else { return }
+        toggleLatched = false
         startCooldown()
         capture.release { [weak self] data in
             guard let self else { return }
@@ -265,6 +283,7 @@ import IOKit.hidsystem
 
     private func cancel(_ reason: String, notify: Bool = true) {
         guard source != nil else { return }
+        toggleLatched = false
         capture.cancel()
         context = nil
         source = nil
@@ -318,6 +337,44 @@ import IOKit.hidsystem
         }
     }
 
+    private func isF5Code(_ code: UInt16) -> Bool {
+        // 96 = standard kVK_F5; 176 (0xB0) = Apple Silicon MacBook physical Dictation (mic) key on F5.
+        code == 96 || code == 176
+    }
+
+    private func modeFor(_ key: String) -> String {
+        key == hotkey ? triggerMode : "hold"
+    }
+
+    private func handleTriggerDown(_ key: String) {
+        if source == key && toggleLatched {
+            release(key)
+            return
+        }
+        guard source == nil else { return }
+        pressedAt = ProcessInfo.processInfo.systemUptime
+        toggleLatched = modeFor(key) == "toggle"
+        begin(key)
+    }
+
+    private func handleTriggerUp(_ key: String) {
+        guard source == key else { return }
+        switch modeFor(key) {
+        case "toggle":
+            // Stay recording hands-free until the user presses the hotkey again (or Esc to cancel).
+            return
+        case "hybrid":
+            if ProcessInfo.processInfo.systemUptime - pressedAt < 0.35 {
+                toggleLatched = true
+                render()
+            } else {
+                release(key)
+            }
+        default:
+            release(key)
+        }
+    }
+
     private func key(_ event: NSEvent) -> Bool {
         let code = event.keyCode, flags = event.modifierFlags
         if event.type == .keyDown && code == 53 && !event.isARepeat {
@@ -327,30 +384,40 @@ import IOKit.hidsystem
         }
         guard !noKeys, source != "button" else { return false }
         let mods = flags.intersection([.command, .control, .shift, .option])
+        let f5Enabled = [hotkey, secondary].contains("f5")
         if event.type == .keyUp {
-            if code == 49 { release("option+space") }
-            if code == 96 { release("f5") }
+            if code == 49 { handleTriggerUp("option+space") }
+            if isF5Code(code) && f5Enabled {
+                handleTriggerUp("f5")
+                return true
+            }
             return false
         }
         if event.type == .flagsChanged {
             if source == "option+space" {
-                if !flags.contains(.option) { release("option+space") }
+                if !flags.contains(.option) { handleTriggerUp("option+space") }
                 return false
             }
-            if code == 61 && flags.rawValue & UInt(NX_DEVICERALTKEYMASK) == 0 { release("right_option"); return false }
-            if code == 61 && mods == .option && [hotkey, secondary].contains("right_option") { begin("right_option") }
-            else if source == "right_option" { cancel("shortcut") }
+            if code == 61 && flags.rawValue & UInt(NX_DEVICERALTKEYMASK) == 0 {
+                handleTriggerUp("right_option")
+                return false
+            }
+            if code == 61 && mods == .option && [hotkey, secondary].contains("right_option") {
+                handleTriggerDown("right_option")
+            } else if source == "right_option" && !toggleLatched {
+                cancel("shortcut")
+            }
             return false
         }
-        let key = code == 49 && mods == .option ? "option+space" : code == 96 && mods.isEmpty ? "f5" : nil
+        let key = code == 49 && mods == .option ? "option+space" : isF5Code(code) && mods.isEmpty ? "f5" : nil
         if let key, [hotkey, secondary].contains(key) {
             if event.isARepeat { return true }
             // Right Option may be the first part of the other configured chord.
-            if source == "right_option" && key == "option+space" { cancel("shortcut") }
-            begin(key)
+            if source == "right_option" && !toggleLatched && key == "option+space" { cancel("shortcut") }
+            handleTriggerDown(key)
             return true
         }
-        if !event.isARepeat { cancel("shortcut") }
+        if !event.isARepeat && !toggleLatched { cancel("shortcut") }
         return false
     }
 }
