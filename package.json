@@ -1,19 +1,28 @@
 {
-  "name": "@local/dsh-voice-enhance",
+  "name": "dsh-saylo",
   "version": "0.2.0",
+  "private": false,
   "type": "module",
-  "description": "DSH-Saylo (声落) — Local streaming voice input method with Rust 32ms denoising, owner voiceprint, Hold-to-Direct, and Quick History Picker for macOS & DeepSeek Harness.",
+  "description": "DSH-Saylo (声落) — Local streaming voice input method with Rust 32ms denoising, continuous adaptive owner voiceprint, Hold-to-Direct, streaming Dynamic Island Markdown card, and Quick History Picker for macOS & DeepSeek Harness.",
+  "author": "baitouwuya",
   "license": "MIT",
-  "repository": "https://github.com/baitouwuya/dsh-saylo.git",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/baitouwuya/dsh-saylo.git"
+  },
   "homepage": "https://github.com/baitouwuya/dsh-saylo#readme",
   "bugs": {
     "url": "https://github.com/baitouwuya/dsh-saylo/issues"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
     "dsh-saylo",
     "saylo",
-    "deepseek-harness",
-    "dsh",
     "macos",
     "voice-ime",
     "mlx",
@@ -22,7 +31,7 @@
   ],
   "meta": {
     "title": "DSH-Saylo · 声落",
-    "description": "话音刚落，字已上屏 — 本地实时流式语音输入法（Rust 32ms 降噪 + 机主声纹 + 长按指令润色 + 历史快贴）。"
+    "description": "话音刚落，字已上屏 — 本地实时流式语音输入法（Rust 32ms 降噪 + 持续学习声纹 + 长按指令润色 + 灵动岛流式卡片 + 历史快贴）。"
   },
   "exports": {
     ".": "./lib/service.js",
@@ -33,12 +42,19 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "lib",
-    "bin",
-    "native",
-    "scripts",
+    "lib/*.js",
+    "bin/dsh-voice-audio-macos",
+    "bin/dsh-voice-widget-macos",
+    "native/*.swift",
+    "native/*.py",
+    "native/VoiceInfo.plist",
+    "native/voice-audio-core/Cargo.toml",
+    "native/voice-audio-core/Cargo.lock",
+    "native/voice-audio-core/src",
+    "scripts/*.mjs",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "build:rust": "node scripts/build-rust-core.mjs",

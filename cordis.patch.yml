@@ -1,8 +1,8 @@
 - insert:
     - id: voice-enhance-settings
-      name: '@local/dsh-voice-enhance/settings'
+      name: 'dsh-saylo/settings'
       config: {}
     - id: voice-enhance
-      name: '@local/dsh-voice-enhance'
+      name: 'dsh-saylo'
     - id: voice-enhance-helper
-      name: '@local/dsh-voice-enhance/voice-helper'
+      name: 'dsh-saylo/voice-helper'
