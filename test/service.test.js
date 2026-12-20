@@ -4,7 +4,7 @@ import { ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
 import { apply } from '../lib/service.js'
-import { apply as installSettings, defaults, validateSettings } from '../lib/settings.js'
+import { apply as installSettings, defaults, defaultSettingsForPlatform, validateSettings } from '../lib/settings.js'
 
 function host(transcript = 'test') {
   const services = {}, effects = [], prompts = [], listeners = {}, agents = new Map(), emitted = []
@@ -157,6 +157,13 @@ test('voice IME settings validate bindings, privacy fields and gracefully ignore
   })
   // Legacy keys from older cordis.patch.yml files are silently ignored on upgrade.
   assert.deepEqual(validateSettings({ inputMode: 'dictation', secondaryHotkey: 'off', secondaryAction: 'agent' }), defaults)
+  assert.equal(defaultSettingsForPlatform('darwin').pttHotkey, 'f5')
+  assert.equal(defaultSettingsForPlatform('darwin').historyHotkey, 'double_f5')
+  assert.equal(defaultSettingsForPlatform('linux').pttHotkey, 'right_option')
+  assert.equal(defaultSettingsForPlatform('linux').historyHotkey, 'double_right_option')
+  assert.equal(defaultSettingsForPlatform('win32').pttHotkey, 'right_option')
+  assert.equal(validateSettings({}, 'linux').pttHotkey, 'right_option')
+  assert.equal(validateSettings({ pttHotkey: 'right_control' }, 'linux').pttHotkey, 'right_control')
   for (const patch of [{ historyHotkey: 'x' }, { holdDirective: 'yes' },
     { screenContext: 1 }, { dictationPolish: null }, { selectionRewrite: 'false' }]) {
     assert.throws(() => validateSettings(patch), TypeError)

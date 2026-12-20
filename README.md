@@ -52,8 +52,9 @@ node node_modules/dsh-saylo/scripts/setup-audio-models.mjs
 ```
 
 #### Linux Additional Setup (Wayland / KDE Plasma)
-- **Runtime packages**: `qt6-base`, `layer-shell-qt`, `libpulse`, `wl-clipboard`, `ydotool` (or `wtype` / `xdotool` for X11).
-- **Global `F5` hotkey on Wayland (`evdev`)**: add your user to the `input` group (`sudo usermod -aG input $USER`, then re-login) — or bind a KDE shortcut to `printf toggle | socat - UNIX-CONNECT:~/.dsh/voice-enhance/control.sock`.
+- **Default hotkey on Linux / Windows**: **`Right Alt`** (`right_option`, avoids `F5` browser refresh!) — tap `Right Alt` to start/stop dictation, hold `Right Alt` (≥0.35s) for Hold-to-Direct / Hold-to-Rewrite / Read-Only Markdown Card, double-tap `Right Alt` for Quick History Picker (`Right Ctrl`, `Alt+Space`, `Alt+H` also supported).
+- **Runtime packages**: `qt6-base`, `layer-shell-qt`, `libpulse`, `wl-clipboard`, `ydotool` (or `wtype` / `xdotool` for X11), optional `kdotool` (KDE Plasma Wayland active window detection).
+- **Global hotkey on Wayland (`evdev`)**: grant udev `uaccess` ACL to keyboard devices & `/dev/uinput` (or add user to `input` group) — or bind a KDE shortcut to `printf toggle | socat - UNIX-CONNECT:~/.dsh/voice-enhance/control.sock`.
 - **Auto-paste on Wayland**: enable `ydotool` daemon (`systemctl --user enable --now ydotool` or `ydotoold`); without it Saylo falls back cleanly to zero-loss clipboard (`已复制 · Ctrl+V`).
 - **Sherpa-ONNX C-API (for Rust 32ms denoiser/VAD/voiceprint)**: install `sherpa-onnx==2.0.4` into `~/.dsh/voice-enhance/.venv-asr` (`uv venv --python 3.12 ~/.dsh/voice-enhance/.venv-asr && uv pip install --python ~/.dsh/voice-enhance/.venv-asr/bin/python sherpa-onnx==2.0.4`).
 

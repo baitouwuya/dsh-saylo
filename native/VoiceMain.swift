@@ -461,7 +461,7 @@ import IOKit.hidsystem
         // Render the floating capsule immediately before IPC/CoreAudio work so wake-up feels instant.
         render()
         if capture.isReady {
-            if historyHotkey == "double_f5" && from == "f5" {
+            if (historyHotkey == "double_f5" && from == "f5") || (historyHotkey == "double_right_option" && from == "right_option") {
                 // Defer ready earcon slightly so a rapid double-tap F5 opens History silently with zero beep.
                 readyCueTimer = Timer.scheduledTimer(withTimeInterval: 0.24, repeats: false) { [weak self] _ in
                     MainActor.assumeIsolated {
@@ -690,7 +690,7 @@ import IOKit.hidsystem
     private func handleTriggerDown(_ key: String) {
         if source == key {
             let now = ProcessInfo.processInfo.systemUptime
-            if key == "f5" && historyHotkey == "double_f5" && directivePhase == .none && (now - pressedAt) < 0.42 {
+            if ((key == "f5" && historyHotkey == "double_f5") || (key == "right_option" && historyHotkey == "double_right_option")) && directivePhase == .none && (now - pressedAt) < 0.42 {
                 swallowDoubleTapUp = true
                 cancel("double_tap")
                 toggleHistoryPanel()

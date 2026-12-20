@@ -26,8 +26,8 @@ struct Settings {
     bool holdDirective = true;
     bool cancelEmptyDirective = true;
     bool voiceApproval = true;
-    QString historyHotkey = QStringLiteral("double_f5");
-    QString pttHotkey = QStringLiteral("f5");
+    QString historyHotkey = QStringLiteral("double_right_option");
+    QString pttHotkey = QStringLiteral("right_option");
     QString triggerMode = QStringLiteral("toggle");
     QString secondaryHotkey = QStringLiteral("off");
     QString secondaryAction = QStringLiteral("agent");
@@ -93,6 +93,12 @@ public:
         QObject::connect(&holdThresholdTimer_, &QTimer::timeout, &capture_, [this]() {
             onPrimaryHoldThreshold();
         });
+        readyCueTimer_.setSingleShot(true);
+        QObject::connect(&readyCueTimer_, &QTimer::timeout, &capture_, [this]() {
+            if (activeHold_ && !directivePhase_ && !selectionDirectMode_) {
+                sound_.play(SoundCues::Cue::Ready);
+            }
+        });
 
         setupStdinReader();
 
@@ -151,8 +157,8 @@ private:
             settings_.holdDirective = msg.value(QStringLiteral("holdDirective")).toBool(true);
             settings_.cancelEmptyDirective = msg.value(QStringLiteral("cancelEmptyDirective")).toBool(true);
             settings_.voiceApproval = msg.value(QStringLiteral("voiceApproval")).toBool(true);
-            settings_.historyHotkey = msg.value(QStringLiteral("historyHotkey")).toString(QStringLiteral("double_f5"));
-            settings_.pttHotkey = msg.value(QStringLiteral("pttHotkey")).toString(QStringLiteral("f5"));
+            settings_.historyHotkey = msg.value(QStringLiteral("historyHotkey")).toString(QStringLiteral("double_right_option"));
+            settings_.pttHotkey = msg.value(QStringLiteral("pttHotkey")).toString(QStringLiteral("right_option"));
             settings_.triggerMode = msg.value(QStringLiteral("triggerMode")).toString(QStringLiteral("toggle"));
             settings_.secondaryHotkey = msg.value(QStringLiteral("secondaryHotkey")).toString(QStringLiteral("off"));
             settings_.secondaryAction = msg.value(QStringLiteral("secondaryAction")).toString(QStringLiteral("agent"));
@@ -245,27 +251,54 @@ private:
             return;
         }
 
-        // Option+H / Alt+H history picker
-        if (settings_.historyHotkey == QStringLiteral("option_h") && altHeld && code == KEY_H) {
+        // Alt+H / Alt+V history picker
+        if (altHeld && ((settings_.historyHotkey == QStringLiteral("option+h") && code == KEY_H)
+                     || (settings_.historyHotkey == QStringLiteral("option+v") && code == KEY_V))) {
             historyPicker_.toggleShow();
             return;
         }
 
-        const int primaryCode = hotkeyNameToEvdev(settings_.pttHotkey);
-        const int secondaryCode = hotkeyNameToEvdev(settings_.secondaryHotkey);
+        // Standalone double-tap history key when it differs from primary hotkey
+        if (settings_.historyHotkey == QStringLiteral("double_right_option")
+            && settings_.pttHotkey != QStringLiteral("right_option") && code == KEY_RIGHTALT) {
+            const qint64 now = QDateTime::currentMSecsSinceEpoch();
+            if (now - lastStandaloneHistoryMs_ < 420) {
+                lastStandaloneHistoryMs_ = 0;
+                historyPicker_.toggleShow();
+                return;
+            }
+            lastStandaloneHistoryMs_ = now;
+        } else if (settings_.historyHotkey == QStringLiteral("double_f5")
+            && settings_.pttHotkey != QStringLiteral("f5") && code == KEY_F5) {
+            const qint64 now = QDateTime::currentMSecsSinceEpoch();
+            if (now - lastStandaloneHistoryMs_ < 420) {
+                lastStandaloneHistoryMs_ = 0;
+                historyPicker_.toggleShow();
+                return;
+            }
+            lastStandaloneHistoryMs_ = now;
+        }
 
-        if (primaryCode >= 0 && code == primaryCode) {
+        const bool primaryIsChord = (settings_.pttHotkey == QStringLiteral("option+space"));
+        const int primaryCode = primaryIsChord ? KEY_SPACE : hotkeyNameToEvdev(settings_.pttHotkey);
+        const int secondaryCode = hotkeyNameToEvdev(settings_.secondaryHotkey);
+        const bool primaryMatched = primaryIsChord ? (altHeld && code == KEY_SPACE)
+                                                   : (primaryCode >= 0 && code == primaryCode);
+
+        if (primaryMatched) {
             if (primaryKeyDown_) return;
             primaryKeyDown_ = true;
             const qint64 now = QDateTime::currentMSecsSinceEpoch();
 
-            // Double-tap F5 → cancel first tap silently & open Quick History Picker.
-            if (settings_.historyHotkey == QStringLiteral("double_f5")
-                && settings_.pttHotkey == QStringLiteral("f5")
+            // Double-tap primary key (Right Alt or F5) → cancel first tap silently & open Quick History Picker.
+            const bool doubleTapMatchesPrimary =
+                (settings_.historyHotkey == QStringLiteral("double_right_option") && settings_.pttHotkey == QStringLiteral("right_option"))
+                || (settings_.historyHotkey == QStringLiteral("double_f5") && settings_.pttHotkey == QStringLiteral("f5"));
+            if (doubleTapMatchesPrimary
                 && activeHold_ && !directivePhase_ && !selectionDirectMode_
                 && (now - lastPrimaryDownMs_) < 420) {
                 lastPrimaryDownMs_ = 0;
-                cancelActive(true);
+                cancelActive(true, false);
                 historyPicker_.toggleShow();
                 return;
             }
@@ -303,7 +336,8 @@ private:
     }
 
     void handleKeyUp(int code) {
-        const int primaryCode = hotkeyNameToEvdev(settings_.pttHotkey);
+        const bool primaryIsChord = (settings_.pttHotkey == QStringLiteral("option+space"));
+        const int primaryCode = primaryIsChord ? KEY_SPACE : hotkeyNameToEvdev(settings_.pttHotkey);
         const int secondaryCode = hotkeyNameToEvdev(settings_.secondaryHotkey);
 
         if (primaryCode >= 0 && code == primaryCode) {
@@ -395,7 +429,14 @@ private:
         }
         emitJson(start);
 
-        sound_.play(SoundCues::Cue::Ready);
+        const bool doubleTapSharesPrimary =
+            (settings_.historyHotkey == QStringLiteral("double_right_option") && source == QStringLiteral("right_option"))
+            || (settings_.historyHotkey == QStringLiteral("double_f5") && source == QStringLiteral("f5"));
+        if (doubleTapSharesPrimary) {
+            readyCueTimer_.start(240);
+        } else {
+            sound_.play(SoundCues::Cue::Ready);
+        }
         if (settings_.floatingWidget) {
             pill_.setState(QStringLiteral("listening"));
         }
@@ -440,8 +481,9 @@ private:
         });
     }
 
-    void cancelActive(bool notifyHost) {
+    void cancelActive(bool notifyHost, bool playCue = true) {
         holdThresholdTimer_.stop();
+        readyCueTimer_.stop();
         const bool wasActive = activeHold_;
         activeHold_ = false;
         directivePhase_ = false;
@@ -451,7 +493,7 @@ private:
         pill_.setPartialText({});
         pill_.hideIsland();
         if (wasActive) {
-            sound_.play(SoundCues::Cue::Cancel);
+            if (playCue) sound_.play(SoundCues::Cue::Cancel);
             if (notifyHost) {
                 emitJson({{QStringLiteral("type"), QStringLiteral("ptt_cancel")}});
             }
@@ -467,6 +509,7 @@ private:
     QuickHistoryPicker historyPicker_;
     ApprovalCard approvalCard_;
     QTimer holdThresholdTimer_;
+    QTimer readyCueTimer_;
     QSocketNotifier *stdinNotifier_ = nullptr;
     QByteArray stdinBuf_;
 
@@ -478,6 +521,7 @@ private:
     bool primaryKeyDown_ = false;
     bool secondaryKeyDown_ = false;
     qint64 lastPrimaryDownMs_ = 0;
+    qint64 lastStandaloneHistoryMs_ = 0;
     QString activeHoldId_;
     LinuxContext activeContext_;
 };
