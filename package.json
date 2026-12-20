@@ -1,9 +1,9 @@
 {
   "name": "dsh-saylo",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": false,
   "type": "module",
-  "description": "DSH-Saylo (声落) — Local streaming voice input method with Rust 32ms denoising, continuous adaptive owner voiceprint, Hold-to-Direct, streaming Dynamic Island Markdown card, and Quick History Picker for macOS & DeepSeek Harness.",
+  "description": "DSH-Saylo (声落) — Local streaming voice input method with Rust 32ms denoising, continuous adaptive owner voiceprint, Hold-to-Direct, streaming Dynamic Island Markdown card, and Quick History Picker for macOS & Linux (DeepSeek Harness).",
   "author": "baitouwuya",
   "license": "MIT",
   "repository": {
@@ -24,6 +24,8 @@
     "dsh-saylo",
     "saylo",
     "macos",
+    "linux",
+    "wayland",
     "voice-ime",
     "mlx",
     "qwen3-asr",
@@ -44,10 +46,14 @@
   "files": [
     "lib/*.js",
     "bin/dsh-voice-audio-macos",
+    "bin/dsh-voice-audio-linux",
     "bin/dsh-voice-widget-macos",
+    "bin/dsh-voice-widget-linux",
     "native/*.swift",
     "native/*.py",
     "native/VoiceInfo.plist",
+    "native/linux/*.h",
+    "native/linux/*.cpp",
     "native/voice-audio-core/Cargo.toml",
     "native/voice-audio-core/Cargo.lock",
     "native/voice-audio-core/src",
@@ -59,6 +65,7 @@
   "scripts": {
     "build:rust": "node scripts/build-rust-core.mjs",
     "build:native": "mkdir -p bin && swiftc -O -warnings-as-errors native/VoiceSound.swift native/VoiceCapture.swift native/VoiceContext.swift native/VoicePaste.swift native/VoiceApprovalCard.swift native/VoiceHistoryPanel.swift native/VoicePanel.swift native/VoiceMain.swift -framework Vision -framework ScreenCaptureKit -framework AppKit -framework AVFoundation -framework CoreAudio -framework CoreGraphics -framework ApplicationServices -framework Foundation -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker native/VoiceInfo.plist -o bin/dsh-voice-widget-macos.tmp && mv -f bin/dsh-voice-widget-macos.tmp bin/dsh-voice-widget-macos",
+    "build:native:linux": "node scripts/build-native-linux.mjs",
     "setup:audio-models": "node scripts/setup-audio-models.mjs",
     "test": "node --test test/*.test.js"
   },

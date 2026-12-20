@@ -73,14 +73,21 @@ fn search_dirs(exe: &Path) -> Vec<PathBuf> {
         .collect();
     dirs.push(exe.join("lib"));
     dirs.push(exe.join("../.models/lib"));
-    let venv = exe.join("../.venv-asr");
-    #[cfg(windows)]
-    dirs.push(venv.join("Lib/site-packages/sherpa_onnx/lib"));
-    #[cfg(unix)]
-    if let Ok(entries) = venv.join("lib").read_dir() {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with("python") {
-                dirs.push(entry.path().join("site-packages/sherpa_onnx/lib"));
+    let mut venvs = vec![exe.join("../.venv-asr")];
+    if let Some(home) = env::home_dir() {
+        let user_base = home.join(".dsh/voice-enhance");
+        dirs.push(user_base.join("models/lib"));
+        venvs.push(user_base.join(".venv-asr"));
+    }
+    for venv in venvs {
+        #[cfg(windows)]
+        dirs.push(venv.join("Lib/site-packages/sherpa_onnx/lib"));
+        #[cfg(unix)]
+        if let Ok(entries) = venv.join("lib").read_dir() {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with("python") {
+                    dirs.push(entry.path().join("site-packages/sherpa_onnx/lib"));
+                }
             }
         }
     }

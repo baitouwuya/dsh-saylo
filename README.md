@@ -21,7 +21,7 @@
 
 ## Install
 
-Requires macOS (Apple Silicon prebuilt binaries included; Intel Macs can run `npm run build:native` & `npm run build:rust`), Node.js 24+, and DeepSeek Harness 0.3.0-rc.3+.
+Supports **macOS** (Apple Silicon prebuilt binaries included) and **Linux x86_64** (Wayland/KDE Plasma `LayerShellQt` + PipeWire/PulseAudio + `evdev` + `wl-copy`/`ydotool` prebuilt binaries included), Node.js 24+, and DeepSeek Harness 0.3.0-rc.3+.
 
 ### Option 1: Install from npm (Recommended)
 
@@ -30,7 +30,7 @@ Add `dsh-saylo` to `~/.dsh/profiles/desktop/package.json`:
 ```json
 {
   "dependencies": {
-    "dsh-saylo": "^0.2.0"
+    "dsh-saylo": "^0.3.0"
   },
   "dsh": {
     "profile": {
@@ -51,11 +51,17 @@ pnpm install
 node node_modules/dsh-saylo/scripts/setup-audio-models.mjs
 ```
 
-Optional MLX `Qwen3-ASR` local streaming runtime (`~/.dsh/voice-enhance/.venv-asr`):
+#### Linux Additional Setup (Wayland / KDE Plasma)
+- **Runtime packages**: `qt6-base`, `layer-shell-qt`, `libpulse`, `wl-clipboard`, `ydotool` (or `wtype` / `xdotool` for X11).
+- **Global `F5` hotkey on Wayland (`evdev`)**: add your user to the `input` group (`sudo usermod -aG input $USER`, then re-login) — or bind a KDE shortcut to `printf toggle | socat - UNIX-CONNECT:~/.dsh/voice-enhance/control.sock`.
+- **Auto-paste on Wayland**: enable `ydotool` daemon (`systemctl --user enable --now ydotool` or `ydotoold`); without it Saylo falls back cleanly to zero-loss clipboard (`已复制 · Ctrl+V`).
+- **Sherpa-ONNX C-API (for Rust 32ms denoiser/VAD/voiceprint)**: install `sherpa-onnx==2.0.4` into `~/.dsh/voice-enhance/.venv-asr` (`uv venv --python 3.12 ~/.dsh/voice-enhance/.venv-asr && uv pip install --python ~/.dsh/voice-enhance/.venv-asr/bin/python sherpa-onnx==2.0.4`).
+
+#### Optional macOS MLX `Qwen3-ASR` Local Streaming Runtime
 
 ```sh
 uv venv --python 3.12 ~/.dsh/voice-enhance/.venv-asr
-uv pip install --python ~/.dsh/voice-enhance/.venv-asr/bin/python mlx-qwen3-asr sherpa-onnx
+uv pip install --python ~/.dsh/voice-enhance/.venv-asr/bin/python mlx-qwen3-asr sherpa-onnx==2.0.4
 ```
 
 Restart DeepSeek Harness and open **声落 · DSH-Saylo** in the sidebar.
