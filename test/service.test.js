@@ -8,7 +8,7 @@ import { apply as installSettings, defaults, defaultSettingsForPlatform, validat
 
 function host(transcript = 'test') {
   const services = {}, effects = [], prompts = [], listeners = {}, agents = new Map(), emitted = []
-  const entry = { options: { id: 'voice-enhance-settings', config: {} } }
+  const entry = { options: { id: 'voice-enhance-settings', config: { sttProvider: 'auto' } } }
   const agent = { id: 'A', ctx: {}, status: 'idle', inbox: { nextStep: [], nextTurn: [] },
     session: { seq: 0, readEvents: async () => [] } }
   const ctx = {
@@ -29,7 +29,7 @@ function host(transcript = 'test') {
     webServer: { register(route) { services.route = route; return () => { delete services.route } } },
   }
   agents.set(agent.id, agent)
-  installSettings(ctx, {})
+  installSettings(ctx, { sttProvider: 'auto' })
   apply(ctx)
   async function request(data, opts = {}) {
     const req = Readable.from([Buffer.isBuffer(data) ? data : Buffer.from(JSON.stringify(data ?? {}))])
@@ -159,8 +159,12 @@ test('voice IME settings validate bindings, privacy fields and gracefully ignore
   assert.deepEqual(validateSettings({ inputMode: 'dictation', secondaryHotkey: 'off', secondaryAction: 'agent' }), defaults)
   assert.equal(defaultSettingsForPlatform('darwin').pttHotkey, 'f5')
   assert.equal(defaultSettingsForPlatform('darwin').historyHotkey, 'double_f5')
+  assert.equal(defaultSettingsForPlatform('darwin').sttProvider, 'qwen3-asr-local')
+  assert.equal(defaultSettingsForPlatform('darwin').qwenAsrModel, 'mlx-community/Qwen3-ASR-1.7B-8bit')
   assert.equal(defaultSettingsForPlatform('linux').pttHotkey, 'right_control')
   assert.equal(defaultSettingsForPlatform('linux').historyHotkey, 'double_right_control')
+  assert.equal(defaultSettingsForPlatform('linux').sttProvider, 'qwen3-asr-local')
+  assert.equal(defaultSettingsForPlatform('linux').qwenAsrModel, 'Qwen/Qwen3-ASR-1.7B')
   assert.equal(defaultSettingsForPlatform('win32').pttHotkey, 'right_control')
   assert.equal(validateSettings({}, 'linux').pttHotkey, 'right_control')
   assert.equal(validateSettings({ pttHotkey: 'right_option' }, 'linux').pttHotkey, 'right_option')

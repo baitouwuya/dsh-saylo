@@ -11,7 +11,7 @@ pub const DIM: usize = 192;
 pub const MAX_SAMPLES: usize = 24;
 pub const MODEL: &str = "campplus_zh_en.onnx";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Sample {
     id: String,
@@ -20,7 +20,7 @@ struct Sample {
     embedding: Vec<f32>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Voiceprint {
     version: u8,

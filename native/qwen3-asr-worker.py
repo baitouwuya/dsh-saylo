@@ -10,17 +10,130 @@ respond quickly without allocating GPU memory.
 from __future__ import annotations
 
 import base64
+import gc
+import inspect
 import io
 import json
 import os
 import sys
 import time
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import numpy as np
 
 from audio_filter import AudioFilterEngine, SAMPLE_RATE
+
+
+def resolve_torch_model_id(model_id: str) -> str:
+    low = model_id.strip().lower()
+    if low.startswith("mlx-community/qwen3-asr-0.6b"):
+        return "Qwen/Qwen3-ASR-0.6B"
+    if low.startswith("mlx-community/qwen3-asr-1.7b"):
+        return "Qwen/Qwen3-ASR-1.7B"
+    return model_id.strip() or "Qwen/Qwen3-ASR-1.7B"
+
+
+@dataclass
+class TorchStreamState:
+    context: str = ""
+    language: str | None = None
+    chunk_size_sec: float = 0.85
+    chunks: list[np.ndarray] = field(default_factory=list)
+    total_samples: int = 0
+    last_infer_samples: int = 0
+    text: str = ""
+    stable_text: str = ""
+
+
+class TorchQwenSession:
+    """PyTorch / CUDA (or CPU) Qwen3-ASR session matching the mlx_qwen3_asr.Session interface."""
+
+    def __init__(self, model_id: str) -> None:
+        import torch
+        from qwen_asr import Qwen3ASRModel
+
+        self._torch = torch
+        self.model_id = resolve_torch_model_id(model_id)
+        if torch.cuda.is_available():
+            dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+            device_map = "cuda:0"
+        else:
+            dtype = torch.float32
+            device_map = "cpu"
+        self._model = Qwen3ASRModel.from_pretrained(
+            self.model_id,
+            dtype=dtype,
+            device_map=device_map,
+            max_inference_batch_size=1,
+            max_new_tokens=512,
+        )
+        sig = inspect.signature(self._model.transcribe)
+        self._accepts_context = "context" in sig.parameters
+
+    def transcribe(self, pcm: np.ndarray, context: str = "", language: str | None = None):
+        if pcm.size == 0:
+            return SimpleNamespace(text="", language=None)
+        audio = np.asarray(pcm, dtype=np.float32)
+        kwargs: dict = {"audio": (audio, SAMPLE_RATE), "language": language}
+        if self._accepts_context and context:
+            kwargs["context"] = context
+        with self._torch.inference_mode():
+            results = self._model.transcribe(**kwargs)
+        first = results[0] if isinstance(results, (list, tuple)) and results else results
+        return SimpleNamespace(
+            text=str(getattr(first, "text", "") or "").strip(),
+            language=getattr(first, "language", None),
+        )
+
+    def init_streaming(
+        self,
+        context: str = "",
+        chunk_size_sec: float = 1.0,
+        unfixed_chunk_num: int = 1,
+        finalization_mode: str = "accuracy",
+        language: str | None = None,
+    ) -> TorchStreamState:
+        _ = (unfixed_chunk_num, finalization_mode)
+        return TorchStreamState(
+            context=context,
+            language=language,
+            chunk_size_sec=max(0.65, min(1.5, float(chunk_size_sec or 0.85))),
+        )
+
+    def feed_audio(self, pcm: np.ndarray, state: TorchStreamState) -> TorchStreamState:
+        if pcm.size > 0:
+            chunk = np.asarray(pcm, dtype=np.float32)
+            state.chunks.append(chunk)
+            state.total_samples += int(chunk.size)
+            step = int(SAMPLE_RATE * state.chunk_size_sec)
+            if state.total_samples >= int(SAMPLE_RATE * 0.35) and (state.total_samples - state.last_infer_samples) >= step:
+                full = np.concatenate(state.chunks)
+                res = self.transcribe(full, context=state.context, language=state.language)
+                state.last_infer_samples = state.total_samples
+                if res.text:
+                    state.text = res.text
+                    state.stable_text = res.text
+        return state
+
+    def finish_streaming(self, state: TorchStreamState) -> TorchStreamState:
+        if state.total_samples > 0 and state.total_samples > state.last_infer_samples:
+            full = np.concatenate(state.chunks)
+            res = self.transcribe(full, context=state.context, language=state.language)
+            state.last_infer_samples = state.total_samples
+            state.text = res.text
+            state.stable_text = res.text
+        return state
+
+    def close(self) -> None:
+        self._model = None
+        gc.collect()
+        if self._torch.cuda.is_available():
+            try:
+                self._torch.cuda.empty_cache()
+            except Exception:
+                pass
 
 
 def emit(payload: dict) -> None:
@@ -86,22 +199,39 @@ def main() -> None:
 
     def ensure_session(model_id: str):
         nonlocal session, loaded_model, mlx_mod
-        if session is not None and loaded_model == model_id:
-            return session, 0.0
-        from mlx_qwen3_asr import Session
-        import mlx.core as mx
+        use_mlx = False
+        if sys.platform == "darwin":
+            try:
+                from mlx_qwen3_asr import Session as MlxSession
+                import mlx.core as mx
+                use_mlx = True
+            except ImportError:
+                use_mlx = False
 
-        mlx_mod = mx
+        effective_id = model_id if use_mlx else resolve_torch_model_id(model_id)
+        if session is not None and loaded_model == effective_id:
+            return session, 0.0
+
         streams.clear()
+        if session is not None and hasattr(session, "close"):
+            try:
+                session.close()
+            except Exception:
+                pass
         session = None
         loaded_model = None
-        try:
-            mx.clear_cache()
-        except Exception:
-            pass
+
         t0 = time.perf_counter()
-        session = Session(model_id)
-        loaded_model = model_id
+        if use_mlx:
+            mlx_mod = mx
+            try:
+                mx.clear_cache()
+            except Exception:
+                pass
+            session = MlxSession(effective_id)
+        else:
+            session = TorchQwenSession(effective_id)
+        loaded_model = effective_id
         return session, (time.perf_counter() - t0)
 
     def parse_filter_opts(msg: dict) -> tuple[bool, bool, float]:
@@ -160,6 +290,11 @@ def main() -> None:
                 break
             elif cmd == "unload":
                 streams.clear()
+                if session is not None and hasattr(session, "close"):
+                    try:
+                        session.close()
+                    except Exception:
+                        pass
                 session = None
                 loaded_model = None
                 if mlx_mod is not None:
@@ -326,10 +461,6 @@ def main() -> None:
                 stream_id = str(msg.get("streamId") or "").strip()
                 streams.pop(stream_id, None)
                 emit({"id": req_id, "ok": True})
-            elif cmd == "warmup":
-                model_id = str(msg.get("model") or "mlx-community/Qwen3-ASR-1.7B-8bit").strip()
-                _, load_sec = ensure_session(model_id)
-                emit({"id": req_id, "ok": True, "loaded": loaded_model, "loadSeconds": round(load_sec, 3)})
             elif cmd == "transcribe":
                 model_id = str(msg.get("model") or "mlx-community/Qwen3-ASR-1.7B-8bit").strip()
                 wav_b64 = msg.get("wavBase64")

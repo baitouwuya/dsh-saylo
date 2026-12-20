@@ -74,6 +74,13 @@ pub fn enroll(models: &mut Models, path: &Path, samples: Vec<f32>) -> Result<Val
     Ok(result)
 }
 
+fn cosine_unit(a: &[f32], b: &[f32]) -> f32 {
+    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let na = a.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+    let nb = b.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+    dot / (na * nb)
+}
+
 struct ScoredSegment {
     score: f32,
     samples: Vec<f32>,
@@ -164,10 +171,28 @@ impl Segments {
         Ok(())
     }
 
+    fn is_solo_speaker(&self) -> bool {
+        if self.scored.len() <= 1 {
+            return true;
+        }
+        // Check that all speech segments in this turn belong to one consistent speaker.
+        // Different speakers in the same turn typically have pairwise cosine < 0.35.
+        for i in 0..self.scored.len() {
+            for j in (i + 1)..self.scored.len() {
+                if cosine_unit(&self.scored[i].embedding, &self.scored[j].embedding) < 0.38 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn resolve_owner(&self) -> (usize, usize, Vec<f32>) {
         if !self.enforce_lock {
             return (self.kept, self.speech_samples, vec![]);
         }
+        let solo = self.is_solo_speaker();
+        let count = self.owner.as_ref().map_or(0, Voiceprint::count);
         let owner_verified = self.scored.iter().any(|seg| {
             let need = if seg.samples.len() < 16_000 {
                 (self.threshold - 0.10).max(0.24)
@@ -176,12 +201,29 @@ impl Segments {
             };
             seg.score >= need
         });
-        if !owner_verified {
+        // When the owner pressed the hotkey themselves and ONLY ONE consistent speaker is talking
+        // (no other person interrupting), avoid deadlocking continuous voiceprint learning on a
+        // new mic, room, volume, or language: allow acoustic variations above `solo_floor` to pass
+        // through AND adapt the voiceprint, while still blocking unrelated voices (< solo_floor).
+        let solo_floor = if count < 6 {
+            0.22
+        } else {
+            (self.threshold - 0.17).max(0.24)
+        };
+        let solo_accepted = !owner_verified
+            && solo
+            && self.auto_adapt
+            && self.scored.iter().any(|seg| seg.score >= solo_floor);
+        if !owner_verified && !solo_accepted {
             return (0, 0, vec![]);
         }
-        // Once ANY segment in this turn proves it is the owner, keep all continuation segments
-        // above the relaxed floor so softer/faster clauses are never dropped mid-sentence.
-        let cont_floor = (self.threshold - 0.14).max(0.22);
+        // Once verified (or accepted as solo owner adaptation), keep all consistent segments above
+        // the relaxed continuation floor so softer/faster clauses are never dropped mid-sentence.
+        let cont_floor = if solo_accepted {
+            (solo_floor - 0.06).max(0.18)
+        } else {
+            (self.threshold - 0.14).max(0.22)
+        };
         const PAD: usize = RATE as usize * 120 / 1000;
         let mut kept = 0usize;
         let mut speech_samples = 0usize;
@@ -203,11 +245,11 @@ impl Segments {
 
     fn maybe_adapt(&self, all_kept: bool) -> (usize, bool) {
         let count = self.owner.as_ref().map_or(0, Voiceprint::count);
-        if !self.auto_adapt || !all_kept {
+        if !self.auto_adapt || !all_kept || !self.is_solo_speaker() {
             return (count, false);
         }
-        // Pick the longest clean segment (>= 1.2s for bootstrap, >= 1.5s for ongoing adaptation).
-        let min_samples = if count < 3 { 19_200 } else { 24_000 };
+        // Pick the longest clean segment (>= 0.8s during early learning, >= 1.2s once mature).
+        let min_samples = if count < 6 { 12_800 } else { 19_200 };
         let Some(best_seg) = self
             .scored
             .iter()
@@ -218,10 +260,10 @@ impl Segments {
         };
         let min_score = if count == 0 {
             0.0
-        } else if count < 3 {
-            0.35
+        } else if count < 6 {
+            0.22
         } else {
-            self.threshold
+            (self.threshold - 0.17).max(0.24)
         };
         if best_seg.score < min_score {
             return (count, false);
@@ -309,4 +351,103 @@ pub fn preprocess(
         result["wavBase64"] = Value::String(audio::wav_base64(audio)?);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::voiceprint::DIM;
+
+    fn unit_vec(primary: usize, secondary: usize, cos: f32) -> Vec<f32> {
+        let mut v = vec![0.0f32; DIM];
+        v[primary] = cos;
+        v[secondary] = (1.0 - cos * cos).max(0.0).sqrt();
+        v
+    }
+
+    #[test]
+    fn solo_speaker_drift_passes_and_adapts_while_stranger_and_bystander_are_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vp.json");
+        for _ in 0..4 {
+            Voiceprint::enroll(&path, unit_vec(0, 1, 1.0), 1.5).unwrap();
+        }
+        let owner = Voiceprint::load(&path).unwrap();
+
+        // 1. Solo owner on new mic/room scoring 0.34 (< 0.45 threshold, >= 0.22 early solo floor):
+        //    must pass through AND adapt instead of deadlocking.
+        let drift_emb = unit_vec(0, 2, 0.34);
+        let segs = Segments {
+            path: path.clone(),
+            owner: owner.clone(),
+            enforce_lock: true,
+            auto_adapt: true,
+            threshold: 0.45,
+            bypass: false,
+            total: 1,
+            kept: 0,
+            speech_samples: 0,
+            best: Some(0.34),
+            scored: vec![ScoredSegment {
+                score: 0.34,
+                samples: vec![0.1; 20_000],
+                embedding: drift_emb,
+            }],
+        };
+        let (kept, _, _) = segs.resolve_owner();
+        assert_eq!(kept, 1);
+        let (count, adapted) = segs.maybe_adapt(true);
+        assert!(adapted);
+        assert_eq!(count, 5);
+
+        // 2. Unrelated stranger speaking alone (score 0.12 < solo_floor): still blocked.
+        let stranger = Segments {
+            path: path.clone(),
+            owner: Voiceprint::load(&path).unwrap(),
+            enforce_lock: true,
+            auto_adapt: true,
+            threshold: 0.45,
+            bypass: false,
+            total: 1,
+            kept: 0,
+            speech_samples: 0,
+            best: Some(0.12),
+            scored: vec![ScoredSegment {
+                score: 0.12,
+                samples: vec![0.1; 20_000],
+                embedding: unit_vec(0, 3, 0.12),
+            }],
+        };
+        assert_eq!(stranger.resolve_owner().0, 0);
+
+        // 3. Mixed 2-speaker turn (owner 0.85 + bystander 0.10): keeps only owner, does NOT adapt.
+        let mixed = Segments {
+            path: path.clone(),
+            owner: Voiceprint::load(&path).unwrap(),
+            enforce_lock: true,
+            auto_adapt: true,
+            threshold: 0.45,
+            bypass: false,
+            total: 2,
+            kept: 0,
+            speech_samples: 0,
+            best: Some(0.85),
+            scored: vec![
+                ScoredSegment {
+                    score: 0.85,
+                    samples: vec![0.1; 20_000],
+                    embedding: unit_vec(0, 4, 0.85),
+                },
+                ScoredSegment {
+                    score: 0.10,
+                    samples: vec![0.1; 20_000],
+                    embedding: unit_vec(0, 5, 0.10),
+                },
+            ],
+        };
+        assert!(!mixed.is_solo_speaker());
+        let (mixed_kept, _, _) = mixed.resolve_owner();
+        assert_eq!(mixed_kept, 1);
+        assert!(!mixed.maybe_adapt(false).1);
+    }
 }
