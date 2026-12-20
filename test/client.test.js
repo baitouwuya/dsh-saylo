@@ -207,3 +207,68 @@ test('history entries support one-click concise and English repolish actions', a
   assert.match(f.render().text, /Switched from plan A to plan B\./)
   f.dispose()
 })
+
+test('Qwen3-ASR model status card shows install progress, mirror toggle, one-click install and prewarm', async () => {
+  const f = desktop()
+  f.status.qwen = {
+    backend: 'mlx',
+    modelId: 'mlx-community/Qwen3-ASR-1.7B-8bit',
+    venvReady: false,
+    runtimeReady: false,
+    sherpaReady: false,
+    modelDownloaded: false,
+    modelSizeMb: 0,
+    cachedModels: {
+      'mlx-community/Qwen3-ASR-1.7B-8bit': { downloaded: false, sizeMb: 0 },
+      'mlx-community/Qwen3-ASR-0.6B-bf16': { downloaded: true, sizeMb: 1200 },
+    },
+    audioModelsReady: false,
+    audioModelsCount: 1,
+    workerRunning: false,
+    allReady: false,
+    install: { state: 'idle', step: '', progress: 0, log: [], error: '' },
+  }
+  f.render(); await tick()
+  let view = f.render()
+  // Summary bar shows alert badge when model is missing; clicking jumps to Keys & STT tab
+  view.button('千问模型未就绪 · 去一键安装').onClick()
+  view = f.render()
+  assert.equal(view.button('按键与引擎')['aria-selected'], true)
+  assert.match(view.text, /千问本地模型安装状态.*未完整安装.*1\/3 待下载/)
+
+  // Toggle hf-mirror and trigger one-click install
+  view.button('国内镜像加速 (hf-mirror)').onClick()
+  view = f.render()
+  await view.button('一键安装千问模型与环境').onClick()
+  assert.deepEqual(f.calls.at(-1), {
+    action: 'install_qwen',
+    model: 'mlx-community/Qwen3-ASR-1.7B-8bit',
+    useMirror: true,
+  })
+
+  // Installing state shows progress, log, and cancel button
+  f.status.qwen.install = { state: 'running', step: '正在下载模型…', progress: 70, log: ['Downloading 70%'], error: '' }
+  view = f.render()
+  assert.match(view.text, /安装中 · 70%.*正在下载模型.*Downloading 70%/)
+  await view.button('取消安装').onClick()
+  assert.deepEqual(f.calls.at(-1), { action: 'cancel_install_qwen' })
+
+  // Ready state shows size and prewarm button
+  f.status.qwen = {
+    ...f.status.qwen,
+    venvReady: true,
+    runtimeReady: true,
+    modelDownloaded: true,
+    modelSizeMb: 2048,
+    cachedModels: { 'mlx-community/Qwen3-ASR-1.7B-8bit': { downloaded: true, sizeMb: 2048 } },
+    audioModelsReady: true,
+    audioModelsCount: 3,
+    allReady: true,
+    install: { state: 'done', step: '完成', progress: 100, log: [], error: '' },
+  }
+  view = f.render()
+  assert.match(view.text, /已安装就绪.*2\.0 GB.*3\/3 就绪/)
+  await view.button('立即预热加载').onClick()
+  assert.deepEqual(f.calls.at(-1), { action: 'prewarm_qwen', model: 'mlx-community/Qwen3-ASR-1.7B-8bit' })
+  f.dispose()
+})
