@@ -273,7 +273,7 @@ test('Qwen3-ASR model status card shows install progress, mirror toggle, one-cli
   f.dispose()
 })
 
-test('npm update badge shows when newer version exists, expands details, supports disable and manual check', async () => {
+test('npm update badge shows when newer version exists, expands details, supports DSH one-click update, disable and manual check', async () => {
   const f = desktop()
   f.status.update = {
     enabled: true,
@@ -283,6 +283,13 @@ test('npm update badge shows when newer version exists, expands details, support
     checking: false,
     checkedAt: Date.now(),
     error: '',
+    installKind: 'registry',
+    canDshUpdate: true,
+    updating: false,
+    updateState: 'idle',
+    updateStep: '',
+    updateMessage: '',
+    updateError: '',
     releaseUrl: 'https://github.com/baitouwuya/dsh-saylo/releases/tag/v0.9.0',
     npmUrl: 'https://www.npmjs.com/package/dsh-saylo',
     installCommand: 'npm install dsh-saylo@latest',
@@ -292,13 +299,27 @@ test('npm update badge shows when newer version exists, expands details, support
   assert.match(view.text, /v0\.8\.0.*↑ v0\.9\.0/)
   view.button('↑ v0.9.0').onClick()
   view = f.render()
-  assert.match(view.text, /npm 已发布新版本 v0\.9\.0.*npm install dsh-saylo@latest/)
+  assert.match(view.text, /通过 DSH 插件管理器更新/)
 
-  // Manual check in Keys & STT tab
+  // One-click DSH update triggers apply_update
+  await view.button('一键更新到 v0.9.0').onClick()
+  assert.deepEqual(f.calls.at(-1), { action: 'apply_update', version: '0.9.0' })
+
+  // While updating, shows step and cancel button
+  f.status.update.updating = true
+  f.status.update.updateStep = 'installing'
+  view = f.render()
+  assert.match(view.text, /DSH 正在安装新版/)
+  await view.button('取消更新').onClick()
+  assert.deepEqual(f.calls.at(-1), { action: 'cancel_update' })
+
+  // Back to idle: manual check and disable toggle
+  f.status.update.updating = false
+  f.status.update.updateStep = ''
+  view = f.render()
   await view.button('立即检查').onClick()
   assert.deepEqual(f.calls.at(-1), { action: 'check_update' })
 
-  // Quick disable button turns off checkUpdates
   await view.button('关闭检测').onClick()
   assert.deepEqual(f.calls.at(-1), { action: 'settings', settings: { checkUpdates: false } })
   f.dispose()

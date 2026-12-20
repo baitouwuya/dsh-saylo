@@ -63,3 +63,103 @@ test('createUpdateChecker reports up-to-date when npm version equals or is older
   assert.equal(st.error, '')
   checker.dispose()
 })
+
+test('applyUpdate invokes DSH pluginManager.updateBundle for registry installs and tracks steps', async () => {
+  const listeners = new Map()
+  const calls = []
+  let resolveUpdate
+  const pm = {
+    async listBundles() {
+      return [{ name: 'dsh-saylo', installed: true, availability: 'profile', source: '^0.8.0', update: 'registry' }]
+    },
+    updateBundle(name, version, opts) {
+      calls.push({ method: 'updateBundle', name, version, opts })
+      return new Promise(r => { resolveUpdate = r })
+    },
+    async cancelInstall(id) { calls.push({ method: 'cancelInstall', id }) },
+  }
+  const ctx = {
+    get: k => (k === 'pluginManager' ? pm : undefined),
+    on(event, fn) {
+      listeners.set(event, fn)
+      return () => listeners.delete(event)
+    },
+  }
+  const checker = createUpdateChecker(ctx, () => ({ checkUpdates: true }), {
+    packageName: 'dsh-saylo',
+    currentVersion: '0.8.0',
+    fetchImpl: async () => ({ ok: true, json: async () => ({ version: '0.9.0' }) }),
+  })
+  const checked = await checker.checkNow()
+  assert.equal(checked.installKind, 'registry')
+  assert.equal(checked.canDshUpdate, true)
+
+  const started = await checker.applyUpdate()
+  assert.equal(started.updating, true)
+  assert.equal(started.updateState, 'running')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].method, 'updateBundle')
+  assert.equal(calls[0].name, 'dsh-saylo')
+  assert.equal(calls[0].version, '0.9.0')
+
+  const reqId = calls[0].opts.requestId
+  listeners.get('plugin-manager/update-state')?.({ requestId: reqId, step: 'installing' })
+  assert.equal(checker.status().updateStep, 'installing')
+
+  await checker.cancelUpdate()
+  assert.deepEqual(calls.at(-1), { method: 'cancelInstall', id: reqId })
+
+  resolveUpdate({ from: '0.8.0', to: '0.9.0', step: 'install', result: { application: 'restart-required', changed: true } })
+  await new Promise(r => setImmediate(r))
+  const done = checker.status()
+  assert.equal(done.updating, false)
+  assert.equal(done.updateState, 'restart-required')
+  assert.match(done.updateMessage, /0\.9\.0/)
+  checker.dispose()
+})
+
+test('applyUpdate protects local file: dev symlinks and migrates tarball installs via installBundle', async () => {
+  const localPm = {
+    async listBundles() {
+      return [{ name: 'dsh-saylo', installed: true, availability: 'profile', source: 'file:/tmp/dsh-saylo' }]
+    },
+    async updateBundle() { throw new Error('must not be called') },
+  }
+  const localChecker = createUpdateChecker({ get: k => (k === 'pluginManager' ? localPm : undefined) }, () => ({ checkUpdates: true }), {
+    packageName: 'dsh-saylo',
+    currentVersion: '0.8.0',
+    fetchImpl: async () => ({ ok: true, json: async () => ({ version: '0.9.0' }) }),
+  })
+  const localCheck = await localChecker.checkNow()
+  assert.equal(localCheck.installKind, 'local')
+  assert.equal(localCheck.canDshUpdate, false)
+  const localRes = await localChecker.applyUpdate('0.9.0')
+  assert.equal(localRes.updateState, 'error')
+  assert.match(localRes.updateError, /本地开发目录/)
+  localChecker.dispose()
+
+  const tarballCalls = []
+  const tarballPm = {
+    async listBundles() {
+      return [{ name: 'dsh-saylo', installed: true, availability: 'profile', source: 'https://github.com/baitouwuya/dsh-saylo/releases/download/v0.8.0/dsh-saylo-0.8.0.tgz' }]
+    },
+    async installBundle(spec, opts) {
+      tarballCalls.push({ spec, opts })
+      return { application: 'applied', changed: true }
+    },
+  }
+  const tarballChecker = createUpdateChecker({ get: k => (k === 'pluginManager' ? tarballPm : undefined) }, () => ({ checkUpdates: true }), {
+    packageName: 'dsh-saylo',
+    currentVersion: '0.8.0',
+    fetchImpl: async () => ({ ok: true, json: async () => ({ version: '0.9.0' }) }),
+  })
+  const tCheck = await tarballChecker.checkNow()
+  assert.equal(tCheck.installKind, 'tarball')
+  assert.equal(tCheck.canDshUpdate, true)
+  await tarballChecker.applyUpdate('0.9.0')
+  await new Promise(r => setImmediate(r))
+  assert.equal(tarballCalls.length, 1)
+  assert.equal(tarballCalls[0].spec, 'dsh-saylo@0.9.0')
+  assert.equal(tarballChecker.status().updateState, 'applied')
+  tarballChecker.dispose()
+})
