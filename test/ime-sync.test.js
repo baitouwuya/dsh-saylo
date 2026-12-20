@@ -102,3 +102,38 @@ test('scanLocalImeLexicons reads Rime sync folder and merges cleanly with imeMem
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('per-utterance phonetic & fuzzy recall pulls rare homophones from 500+ terms while capping context <= 16', () => {
+  const mem = createImeMemory({ persist: false })
+  mem.addTerm('DeepSeek')
+
+  // Simulate a large Rime dictionary with 500 high-frequency unrelated terms + rare long-tail targets
+  const entries = []
+  for (let i = 0; i < 500; i++) {
+    entries.push({ term: `高频词条${i}`, weight: 100 - (i % 50), reading: 'gao pin ci tiao' })
+  }
+  entries.push(
+    { term: '长裤', weight: 2, reading: 'chang ku' },
+    { term: '仓库', weight: 1, reading: 'cang ku' },
+    { term: '充电宝', weight: 1, reading: 'chong dian bao' },
+    { term: 'OpenLess', weight: 1, reading: '' },
+    { term: 'LayerShellQt', weight: 1, reading: '' },
+  )
+  mem.syncExternalTerms(entries)
+
+  // Pre-ASR (no utterance): strictly capped at <= 12
+  const preAsr = mem.contextFor({ appName: 'VS Code' })
+  assert.ok(preAsr.personalTerms.length <= 12)
+
+  // Utterance with Mandarin homophone ("长裤" -> recalls rare "仓库"), partial CJK ("充电保" -> "充电宝"), and English typo ("OpenLease" -> "OpenLess")
+  const t0 = performance.now()
+  const polishCtx = mem.contextFor({ appName: 'VS Code' }, { utterance: '帮我看看长裤里的OpenLease和充电保' })
+  const elapsedMs = performance.now() - t0
+
+  assert.ok(polishCtx.personalTerms.length <= 16, `Expected <= 16 terms, got ${polishCtx.personalTerms.length}`)
+  assert.ok(polishCtx.personalTerms.includes('仓库'), `Expected phonetic recall of 仓库, got: ${polishCtx.personalTerms}`)
+  assert.ok(polishCtx.personalTerms.includes('充电宝'), `Expected CJK bigram recall of 充电宝, got: ${polishCtx.personalTerms}`)
+  assert.ok(polishCtx.personalTerms.includes('OpenLess'), `Expected English fuzzy recall of OpenLess, got: ${polishCtx.personalTerms}`)
+  assert.ok(polishCtx.personalTerms.includes('DeepSeek'), 'Expected pinned anchor DeepSeek to remain included')
+  assert.ok(elapsedMs < 50, `Recall should be sub-millisecond, took ${elapsedMs.toFixed(2)}ms`)
+})
