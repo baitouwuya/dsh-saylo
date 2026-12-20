@@ -272,3 +272,34 @@ test('Qwen3-ASR model status card shows install progress, mirror toggle, one-cli
   assert.deepEqual(f.calls.at(-1), { action: 'prewarm_qwen', model: 'mlx-community/Qwen3-ASR-1.7B-8bit' })
   f.dispose()
 })
+
+test('npm update badge shows when newer version exists, expands details, supports disable and manual check', async () => {
+  const f = desktop()
+  f.status.update = {
+    enabled: true,
+    currentVersion: '0.8.0',
+    latestVersion: '0.9.0',
+    updateAvailable: true,
+    checking: false,
+    checkedAt: Date.now(),
+    error: '',
+    releaseUrl: 'https://github.com/baitouwuya/dsh-saylo/releases/tag/v0.9.0',
+    npmUrl: 'https://www.npmjs.com/package/dsh-saylo',
+    installCommand: 'npm install dsh-saylo@latest',
+  }
+  f.render(); await tick()
+  let view = f.render()
+  assert.match(view.text, /v0\.8\.0.*↑ v0\.9\.0/)
+  view.button('↑ v0.9.0').onClick()
+  view = f.render()
+  assert.match(view.text, /npm 已发布新版本 v0\.9\.0.*npm install dsh-saylo@latest/)
+
+  // Manual check in Keys & STT tab
+  await view.button('立即检查').onClick()
+  assert.deepEqual(f.calls.at(-1), { action: 'check_update' })
+
+  // Quick disable button turns off checkUpdates
+  await view.button('关闭检测').onClick()
+  assert.deepEqual(f.calls.at(-1), { action: 'settings', settings: { checkUpdates: false } })
+  f.dispose()
+})
