@@ -26,8 +26,8 @@ struct Settings {
     bool holdDirective = true;
     bool cancelEmptyDirective = true;
     bool voiceApproval = true;
-    QString historyHotkey = QStringLiteral("double_right_option");
-    QString pttHotkey = QStringLiteral("right_option");
+    QString historyHotkey = QStringLiteral("double_right_control");
+    QString pttHotkey = QStringLiteral("right_control");
     QString triggerMode = QStringLiteral("toggle");
     QString secondaryHotkey = QStringLiteral("off");
     QString secondaryAction = QStringLiteral("agent");
@@ -157,8 +157,8 @@ private:
             settings_.holdDirective = msg.value(QStringLiteral("holdDirective")).toBool(true);
             settings_.cancelEmptyDirective = msg.value(QStringLiteral("cancelEmptyDirective")).toBool(true);
             settings_.voiceApproval = msg.value(QStringLiteral("voiceApproval")).toBool(true);
-            settings_.historyHotkey = msg.value(QStringLiteral("historyHotkey")).toString(QStringLiteral("double_right_option"));
-            settings_.pttHotkey = msg.value(QStringLiteral("pttHotkey")).toString(QStringLiteral("right_option"));
+            settings_.historyHotkey = msg.value(QStringLiteral("historyHotkey")).toString(QStringLiteral("double_right_control"));
+            settings_.pttHotkey = msg.value(QStringLiteral("pttHotkey")).toString(QStringLiteral("right_control"));
             settings_.triggerMode = msg.value(QStringLiteral("triggerMode")).toString(QStringLiteral("toggle"));
             settings_.secondaryHotkey = msg.value(QStringLiteral("secondaryHotkey")).toString(QStringLiteral("off"));
             settings_.secondaryAction = msg.value(QStringLiteral("secondaryAction")).toString(QStringLiteral("agent"));
@@ -259,7 +259,16 @@ private:
         }
 
         // Standalone double-tap history key when it differs from primary hotkey
-        if (settings_.historyHotkey == QStringLiteral("double_right_option")
+        if (settings_.historyHotkey == QStringLiteral("double_right_control")
+            && settings_.pttHotkey != QStringLiteral("right_control") && code == KEY_RIGHTCTRL) {
+            const qint64 now = QDateTime::currentMSecsSinceEpoch();
+            if (now - lastStandaloneHistoryMs_ < 420) {
+                lastStandaloneHistoryMs_ = 0;
+                historyPicker_.toggleShow();
+                return;
+            }
+            lastStandaloneHistoryMs_ = now;
+        } else if (settings_.historyHotkey == QStringLiteral("double_right_option")
             && settings_.pttHotkey != QStringLiteral("right_option") && code == KEY_RIGHTALT) {
             const qint64 now = QDateTime::currentMSecsSinceEpoch();
             if (now - lastStandaloneHistoryMs_ < 420) {
@@ -285,14 +294,24 @@ private:
         const bool primaryMatched = primaryIsChord ? (altHeld && code == KEY_SPACE)
                                                    : (primaryCode >= 0 && code == primaryCode);
 
+        // If user holds a modifier primary key (Right Ctrl / Right Alt) and presses another key
+        // (e.g. Right Ctrl + C), treat it as a normal keyboard shortcut and cancel dictation silently.
+        if (!primaryMatched && primaryKeyDown_ && activeHold_
+            && (settings_.pttHotkey == QStringLiteral("right_control") || settings_.pttHotkey == QStringLiteral("right_option"))
+            && !directivePhase_ && !selectionDirectMode_) {
+            cancelActive(true, false);
+            return;
+        }
+
         if (primaryMatched) {
             if (primaryKeyDown_) return;
             primaryKeyDown_ = true;
             const qint64 now = QDateTime::currentMSecsSinceEpoch();
 
-            // Double-tap primary key (Right Alt or F5) → cancel first tap silently & open Quick History Picker.
+            // Double-tap primary key (Right Ctrl, Right Alt, or F5) → cancel first tap silently & open Quick History Picker.
             const bool doubleTapMatchesPrimary =
-                (settings_.historyHotkey == QStringLiteral("double_right_option") && settings_.pttHotkey == QStringLiteral("right_option"))
+                (settings_.historyHotkey == QStringLiteral("double_right_control") && settings_.pttHotkey == QStringLiteral("right_control"))
+                || (settings_.historyHotkey == QStringLiteral("double_right_option") && settings_.pttHotkey == QStringLiteral("right_option"))
                 || (settings_.historyHotkey == QStringLiteral("double_f5") && settings_.pttHotkey == QStringLiteral("f5"));
             if (doubleTapMatchesPrimary
                 && activeHold_ && !directivePhase_ && !selectionDirectMode_
@@ -430,7 +449,8 @@ private:
         emitJson(start);
 
         const bool doubleTapSharesPrimary =
-            (settings_.historyHotkey == QStringLiteral("double_right_option") && source == QStringLiteral("right_option"))
+            (settings_.historyHotkey == QStringLiteral("double_right_control") && source == QStringLiteral("right_control"))
+            || (settings_.historyHotkey == QStringLiteral("double_right_option") && source == QStringLiteral("right_option"))
             || (settings_.historyHotkey == QStringLiteral("double_f5") && source == QStringLiteral("f5"));
         if (doubleTapSharesPrimary) {
             readyCueTimer_.start(240);

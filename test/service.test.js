@@ -159,11 +159,11 @@ test('voice IME settings validate bindings, privacy fields and gracefully ignore
   assert.deepEqual(validateSettings({ inputMode: 'dictation', secondaryHotkey: 'off', secondaryAction: 'agent' }), defaults)
   assert.equal(defaultSettingsForPlatform('darwin').pttHotkey, 'f5')
   assert.equal(defaultSettingsForPlatform('darwin').historyHotkey, 'double_f5')
-  assert.equal(defaultSettingsForPlatform('linux').pttHotkey, 'right_option')
-  assert.equal(defaultSettingsForPlatform('linux').historyHotkey, 'double_right_option')
-  assert.equal(defaultSettingsForPlatform('win32').pttHotkey, 'right_option')
-  assert.equal(validateSettings({}, 'linux').pttHotkey, 'right_option')
-  assert.equal(validateSettings({ pttHotkey: 'right_control' }, 'linux').pttHotkey, 'right_control')
+  assert.equal(defaultSettingsForPlatform('linux').pttHotkey, 'right_control')
+  assert.equal(defaultSettingsForPlatform('linux').historyHotkey, 'double_right_control')
+  assert.equal(defaultSettingsForPlatform('win32').pttHotkey, 'right_control')
+  assert.equal(validateSettings({}, 'linux').pttHotkey, 'right_control')
+  assert.equal(validateSettings({ pttHotkey: 'right_option' }, 'linux').pttHotkey, 'right_option')
   for (const patch of [{ historyHotkey: 'x' }, { holdDirective: 'yes' },
     { screenContext: 1 }, { dictationPolish: null }, { selectionRewrite: 'false' }]) {
     assert.throws(() => validateSettings(patch), TypeError)

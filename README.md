@@ -52,7 +52,7 @@ node node_modules/dsh-saylo/scripts/setup-audio-models.mjs
 ```
 
 #### Linux Additional Setup (Wayland / KDE Plasma)
-- **Default hotkey on Linux / Windows**: **`Right Alt`** (`right_option`, avoids `F5` browser refresh!) — tap `Right Alt` to start/stop dictation, hold `Right Alt` (≥0.35s) for Hold-to-Direct / Hold-to-Rewrite / Read-Only Markdown Card, double-tap `Right Alt` for Quick History Picker (`Right Ctrl`, `Alt+Space`, `Alt+H` also supported).
+- **Default hotkey on Linux / Windows**: **`Right Ctrl`** (`right_control`, present on virtually all laptops & compact 75%/98% keyboards, avoids `F5` browser refresh!) — tap `Right Ctrl` to start/stop dictation, hold `Right Ctrl` (≥0.35s) for Hold-to-Direct / Hold-to-Rewrite / Read-Only Markdown Card, double-tap `Right Ctrl` for Quick History Picker (`Right Ctrl + another key` cancels cleanly as a normal shortcut; `Right Alt`, `Alt+Space`, `Alt+H` also supported).
 - **Runtime packages**: `qt6-base`, `layer-shell-qt`, `libpulse`, `wl-clipboard`, `ydotool` (or `wtype` / `xdotool` for X11), optional `kdotool` (KDE Plasma Wayland active window detection).
 - **Global hotkey on Wayland (`evdev`)**: grant udev `uaccess` ACL to keyboard devices & `/dev/uinput` (or add user to `input` group) — or bind a KDE shortcut to `printf toggle | socat - UNIX-CONNECT:~/.dsh/voice-enhance/control.sock`.
 - **Auto-paste on Wayland**: enable `ydotool` daemon (`systemctl --user enable --now ydotool` or `ydotoold`); without it Saylo falls back cleanly to zero-loss clipboard (`已复制 · Ctrl+V`).
