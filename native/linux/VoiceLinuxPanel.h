@@ -67,14 +67,28 @@ inline void centerTopX11(QWidget *w, int topMargin) {
     }
 }
 
+inline void syncLayerSize(QWidget *w, const QSize &sz) {
+    w->setFixedSize(sz);
+    if (isWaylandPlatform() && w->windowHandle()) {
+        if (auto *ls = LayerShellQt::Window::get(w->windowHandle())) {
+            ls->setDesiredSize(sz);
+        }
+    }
+}
+
 // 1. Top-Center 60fps Dynamic Island Pill + Detached Left Directive Mini-Pill.
+// Uses a fixed transparent stage so the capsule expands smoothly at 60fps on Wayland
+// without triggering compositor resize flicker or truncation.
 class DynamicIslandPill : public QWidget {
 public:
+    static constexpr int kStageWidth = 840;
+    static constexpr int kStageHeight = 48;
+
     std::function<void()> onCancelClicked;
 
     explicit DynamicIslandPill(QWidget *parent = nullptr) : QWidget(parent) {
         configureOverlayWindow(this, 14, false);
-        setFixedSize(260, 44);
+        syncLayerSize(this, QSize(kStageWidth, kStageHeight));
         animTimer_.setInterval(16);
         connect(&animTimer_, &QTimer::timeout, this, &DynamicIslandPill::tickAnimation);
         hideTimer_.setSingleShot(true);
@@ -122,7 +136,7 @@ public:
         recomputeTargetWidth();
         if (!isVisible()) {
             currentWidth_ = targetWidth_;
-            resize(static_cast<int>(currentWidth_), 44);
+            updateInputRegion();
             centerTopX11(this, 14);
             show();
         }
@@ -150,16 +164,19 @@ protected:
 
         const int pillH = 38;
         const int y = (height() - pillH) / 2;
+        const int totalW = std::clamp(static_cast<int>(std::round(currentWidth_)), 160, kStageWidth - 8);
+        const int startX = (width() - totalW) / 2;
 
         // Detached Left Directive Mini-Pill (8px gap)
-        int mainX = 4;
+        int mainX = startX;
+        int mainW = totalW;
         if (!directiveText_.isEmpty()) {
             const int dirW = computeDirectiveWidth();
-            const QRectF dirRect(4.0, y, dirW, pillH);
+            const QRectF dirRect(startX, y, dirW, pillH);
             QPainterPath dirPath;
             dirPath.addRoundedRect(dirRect, pillH / 2.0, pillH / 2.0);
-            p.fillPath(dirPath, QColor(24, 18, 36, 232));
-            p.setPen(QPen(QColor(196, 152, 255, 175), 1.3));
+            p.fillPath(dirPath, QColor(24, 18, 36, 234));
+            p.setPen(QPen(QColor(196, 152, 255, 180), 1.3));
             p.drawPath(dirPath);
 
             QFont f = font();
@@ -170,14 +187,14 @@ protected:
             const QString label = QStringLiteral("✦ ") + directiveText_;
             p.drawText(dirRect.adjusted(12, 0, -10, 0), Qt::AlignVCenter | Qt::AlignLeft,
                        p.fontMetrics().elidedText(label, Qt::ElideRight, dirW - 22));
-            mainX = 4 + dirW + 8;
+            mainX = startX + dirW + 8;
+            mainW = std::max(140, totalW - dirW - 8);
         }
 
-        const int mainW = std::max(140, width() - mainX - 4);
         const QRectF mainRect(mainX, y, mainW, pillH);
         QPainterPath mainPath;
         mainPath.addRoundedRect(mainRect, pillH / 2.0, pillH / 2.0);
-        p.fillPath(mainPath, QColor(14, 16, 22, 236));
+        p.fillPath(mainPath, QColor(14, 16, 22, 238));
         p.setPen(QPen(accentColor(), 1.4));
         p.drawPath(mainPath);
 
@@ -290,22 +307,25 @@ private:
         f.setPixelSize(13);
         f.setWeight(QFont::Medium);
         const int tw = QFontMetrics(f).horizontalAdvance(displayText());
-        const int mainW = std::clamp(tw + 96, 176, 540);
+        const int mainW = std::clamp(tw + 104, 184, 620);
         const int dirW = computeDirectiveWidth();
-        targetWidth_ = static_cast<float>(mainW + (dirW > 0 ? dirW + 8 : 0) + 8);
+        targetWidth_ = static_cast<float>(std::min(kStageWidth - 8, mainW + (dirW > 0 ? dirW + 8 : 0)));
+    }
+
+    void updateInputRegion() {
+        if (!windowHandle()) return;
+        const int totalW = std::clamp(static_cast<int>(std::round(currentWidth_)), 160, kStageWidth - 8);
+        const int startX = (width() - totalW) / 2;
+        windowHandle()->setMask(QRegion(QRect(startX - 2, 0, totalW + 4, height())));
     }
 
     void tickAnimation() {
         phase_ += 0.12f;
         smoothedLevel_ += (targetLevel_ - smoothedLevel_) * 0.25f;
         const float diff = targetWidth_ - currentWidth_;
-        if (std::abs(diff) > 0.8f) {
+        if (std::abs(diff) > 0.6f) {
             currentWidth_ += diff * 0.22f;
-            const int w = static_cast<int>(std::round(currentWidth_));
-            if (w != width()) {
-                resize(w, 44);
-                centerTopX11(this, 14);
-            }
+            updateInputRegion();
         }
         update();
     }
@@ -395,7 +415,7 @@ public:
         browser_->document()->setTextWidth(width() - 40);
         const int docH = static_cast<int>(browser_->document()->size().height());
         const int targetH = std::clamp(docH + 74, 120, 460);
-        setFixedHeight(targetH);
+        syncLayerSize(this, QSize(560, targetH));
         if (!isVisible()) {
             centerTopX11(this, 18);
             show();
@@ -504,7 +524,7 @@ public:
             list_->setCurrentRow(0);
         }
         const int h = std::clamp(static_cast<int>(std::max<size_t>(1, items_.size())) * 36 + 56, 100, 380);
-        setFixedHeight(h);
+        syncLayerSize(this, QSize(440, h));
         centerTopX11(this, 64);
         show();
         raise();
