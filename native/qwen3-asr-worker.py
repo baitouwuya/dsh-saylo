@@ -257,6 +257,12 @@ class StreamEntry:
 
 
 def main() -> None:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8")
+            except Exception:
+                pass
     audio_filter = AudioFilterEngine()
     session = None
     loaded_model: str | None = None

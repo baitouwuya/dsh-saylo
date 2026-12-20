@@ -21,16 +21,16 @@
 
 ## Install
 
-Supports **macOS** (Apple Silicon prebuilt binaries included) and **Linux x86_64** (Wayland/KDE Plasma `LayerShellQt` + PipeWire/PulseAudio + `evdev` + `wl-copy`/`ydotool` prebuilt binaries included), Node.js 24+, and DeepSeek Harness 0.3.0-rc.3+.
+Supports **macOS** (Apple Silicon prebuilt binaries), **Linux x86_64** (Wayland/KDE Plasma `LayerShellQt` + PipeWire + `evdev`), and **Windows 10/11 x86_64** (zero-dependency pure Win32/GDI+/WinMM prebuilt `.exe` binaries), Node.js 24+, and DeepSeek Harness 0.3.0-rc.3+.
 
 ### Option 1: Install from npm (Recommended)
 
-Add `dsh-saylo` to `~/.dsh/profiles/desktop/package.json`:
+Add `dsh-saylo` to `~/.dsh/profiles/desktop/package.json` (`%USERPROFILE%\.dsh\profiles\desktop\package.json` on Windows):
 
 ```json
 {
   "dependencies": {
-    "dsh-saylo": "^0.3.0"
+    "dsh-saylo": "^0.6.0"
   },
   "dsh": {
     "profile": {
@@ -57,6 +57,16 @@ node node_modules/dsh-saylo/scripts/setup-audio-models.mjs
 - **Global hotkey on Wayland (`evdev`)**: grant udev `uaccess` ACL to keyboard devices & `/dev/uinput` (or add user to `input` group) — or bind a KDE shortcut to `printf toggle | socat - UNIX-CONNECT:~/.dsh/voice-enhance/control.sock`.
 - **Auto-paste on Wayland**: enable `ydotool` daemon (`systemctl --user enable --now ydotool` or `ydotoold`); without it Saylo falls back cleanly to zero-loss clipboard (`已复制 · Ctrl+V`).
 - **Sherpa-ONNX C-API (for Rust 32ms denoiser/VAD/voiceprint)**: install `sherpa-onnx==2.0.4` into `~/.dsh/voice-enhance/.venv-asr` (`uv venv --python 3.12 ~/.dsh/voice-enhance/.venv-asr && uv pip install --python ~/.dsh/voice-enhance/.venv-asr/bin/python sherpa-onnx==2.0.4`).
+
+#### Windows 10 / 11 Setup
+- **Zero extra runtime dependencies**: Both `bin/dsh-voice-audio-win.exe` (Rust 32ms audio core) and `bin/dsh-voice-widget-win.exe` (pure Win32/GDI+/WinMM 60fps Dynamic Island + `WH_KEYBOARD_LL` global hotkeys + `SendInput` auto-paste) are prebuilt and included — no VC++ Redistributable or Qt install needed.
+- **Default hotkey**: **`Right Ctrl`** (tap to start/stop, hold ≥0.35s for Hold-to-Direct / Hold-to-Rewrite / Read-Only Markdown Card, double-tap for Quick History Picker; or record any custom key/combo in Tab 2).
+- **Audio models & local Qwen3-ASR (NVIDIA CUDA / CPU)**:
+  ```powershell
+  node "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-saylo\scripts\setup-audio-models.mjs"
+  uv venv --python 3.12 "$env:USERPROFILE\.dsh\voice-enhance\.venv-asr"
+  uv pip install --python "$env:USERPROFILE\.dsh\voice-enhance\.venv-asr\Scripts\python.exe" sherpa-onnx==2.0.4 torch torchaudio qwen-asr
+  ```
 
 #### Optional macOS MLX `Qwen3-ASR` Local Streaming Runtime
 

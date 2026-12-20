@@ -170,18 +170,25 @@ test('unresponsive helper is terminated after graceful quit', async t => {
 })
 
 test('unsupported platforms and missing binaries log a warning without spawning', t => {
-  for (const [options, expected] of [[{ platform: 'win32' }, /macOS or Linux/], [{ helperBin: '/no/such/helper' }, /Missing/], [{ platform: 'linux', helperBin: '/no/such/linux-helper' }, /build:native:linux/]]) {
+  for (const [options, expected] of [
+    [{ platform: 'freebsd' }, /macOS, Linux or Windows/],
+    [{ helperBin: '/no/such/helper' }, /Missing/],
+    [{ platform: 'linux', helperBin: '/no/such/linux-helper' }, /build:native:linux/],
+    [{ platform: 'win32', helperBin: '/no/such/win-helper' }, /build:native:win/],
+  ]) {
     const { children, warnings } = fixture(t, options)
     assert.equal(children.length, 0)
     assert.match(warnings[0], expected)
   }
 })
 
-test('linux platform spawns the native Linux widget helper cleanly', async t => {
-  const { children: [p], warnings } = fixture(t, { platform: 'linux' })
-  await until(() => p.messages.length === 3)
-  assert.equal(warnings.length, 0)
-  assert.equal(p.messages[0].type, 'settings')
+test('linux and win32 platforms spawn the native widget helper cleanly', async t => {
+  for (const platform of ['linux', 'win32']) {
+    const { children: [p], warnings } = fixture(t, { platform })
+    await until(() => p.messages.length === 3)
+    assert.equal(warnings.length, 0)
+    assert.equal(p.messages[0].type, 'settings')
+  }
 })
 
 test('helper replays current card, forwards bound physical decisions, feedback and external clear', async t => {
