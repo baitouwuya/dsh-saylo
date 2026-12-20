@@ -35,8 +35,8 @@ struct Settings {
     bool holdDirective = true;
     bool cancelEmptyDirective = true;
     bool voiceApproval = true;
-    std::string historyHotkey = "double_right_control";
-    std::string pttHotkey = "right_control";
+    std::string historyHotkey = "double_right_option";
+    std::string pttHotkey = "right_option";
     std::string triggerMode = "toggle";
     std::string secondaryHotkey = "off";
     std::string secondaryAction = "agent";
@@ -170,8 +170,8 @@ private:
             settings_.holdDirective = msg.boolean("holdDirective", true);
             settings_.cancelEmptyDirective = msg.boolean("cancelEmptyDirective", true);
             settings_.voiceApproval = msg.boolean("voiceApproval", true);
-            settings_.historyHotkey = msg.str("historyHotkey", "double_right_control");
-            settings_.pttHotkey = msg.str("pttHotkey", "right_control");
+            settings_.historyHotkey = msg.str("historyHotkey", "double_right_option");
+            settings_.pttHotkey = msg.str("pttHotkey", "right_option");
             settings_.triggerMode = msg.str("triggerMode", "toggle");
             settings_.secondaryHotkey = msg.str("secondaryHotkey", "off");
             settings_.secondaryAction = msg.str("secondaryAction", "agent");

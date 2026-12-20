@@ -52,7 +52,7 @@ node node_modules/dsh-saylo/scripts/setup-audio-models.mjs
 ```
 
 #### Linux Additional Setup (Wayland / KDE Plasma)
-- **Default hotkey on Linux / Windows**: **`Right Ctrl`** (`right_control`, present on virtually all laptops & compact 75%/98% keyboards, avoids `F5` browser refresh!) — tap `Right Ctrl` to start/stop dictation, hold `Right Ctrl` (≥0.35s) for Hold-to-Direct / Hold-to-Rewrite / Read-Only Markdown Card, double-tap `Right Ctrl` for Quick History Picker (`Right Ctrl + another key` cancels cleanly as a normal shortcut; `Right Alt`, `Alt+Space`, `Alt+H` also supported).
+- **Default hotkey on Linux / Windows**: **`Right Alt`** (`right_option`, avoids `F5` browser refresh and never triggers menu bars!) — tap `Right Alt` to start/stop dictation, hold `Right Alt` (≥0.35s) for Hold-to-Direct / Hold-to-Rewrite / Read-Only Markdown Card, double-tap `Right Alt` for Quick History Picker (compact keyboards without Right Alt can switch to `Right Ctrl` or click **Record** in settings to bind any key/combo).
 - **Runtime packages**: `qt6-base`, `layer-shell-qt`, `libpulse`, `wl-clipboard`, `ydotool` (or `wtype` / `xdotool` for X11), optional `kdotool` (KDE Plasma Wayland active window detection).
 - **Global hotkey on Wayland (`evdev`)**: grant udev `uaccess` ACL to keyboard devices & `/dev/uinput` (or add user to `input` group) — or bind a KDE shortcut to `printf toggle | socat - UNIX-CONNECT:~/.dsh/voice-enhance/control.sock`.
 - **Auto-paste on Wayland**: enable `ydotool` daemon (`systemctl --user enable --now ydotool` or `ydotoold`); without it Saylo falls back cleanly to zero-loss clipboard (`已复制 · Ctrl+V`).
@@ -60,7 +60,7 @@ node node_modules/dsh-saylo/scripts/setup-audio-models.mjs
 
 #### Windows 10 / 11 Setup
 - **Zero extra runtime dependencies**: Both `bin/dsh-voice-audio-win.exe` (Rust 32ms audio core) and `bin/dsh-voice-widget-win.exe` (pure Win32/GDI+/WinMM 60fps Dynamic Island + `WH_KEYBOARD_LL` global hotkeys + `SendInput` auto-paste) are prebuilt and included — no VC++ Redistributable or Qt install needed.
-- **Default hotkey**: **`Right Ctrl`** (tap to start/stop, hold ≥0.35s for Hold-to-Direct / Hold-to-Rewrite / Read-Only Markdown Card, double-tap for Quick History Picker; or record any custom key/combo in Tab 2).
+- **Default hotkey**: **`Right Alt`** (tap to start/stop, hold ≥0.35s for Hold-to-Direct / Hold-to-Rewrite / Read-Only Markdown Card, double-tap for Quick History Picker; compact keyboards without Right Alt can switch to `Right Ctrl` or click **Record** in Tab 2).
 - **Audio models & local Qwen3-ASR (NVIDIA CUDA / CPU)**:
   ```powershell
   node "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-saylo\scripts\setup-audio-models.mjs"

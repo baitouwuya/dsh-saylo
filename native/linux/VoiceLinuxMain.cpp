@@ -26,8 +26,8 @@ struct Settings {
     bool holdDirective = true;
     bool cancelEmptyDirective = true;
     bool voiceApproval = true;
-    QString historyHotkey = QStringLiteral("double_right_control");
-    QString pttHotkey = QStringLiteral("right_control");
+    QString historyHotkey = QStringLiteral("double_right_option");
+    QString pttHotkey = QStringLiteral("right_option");
     QString triggerMode = QStringLiteral("toggle");
     QString secondaryHotkey = QStringLiteral("off");
     QString secondaryAction = QStringLiteral("agent");
@@ -158,8 +158,8 @@ private:
             settings_.holdDirective = msg.value(QStringLiteral("holdDirective")).toBool(true);
             settings_.cancelEmptyDirective = msg.value(QStringLiteral("cancelEmptyDirective")).toBool(true);
             settings_.voiceApproval = msg.value(QStringLiteral("voiceApproval")).toBool(true);
-            settings_.historyHotkey = msg.value(QStringLiteral("historyHotkey")).toString(QStringLiteral("double_right_control"));
-            settings_.pttHotkey = msg.value(QStringLiteral("pttHotkey")).toString(QStringLiteral("right_control"));
+            settings_.historyHotkey = msg.value(QStringLiteral("historyHotkey")).toString(QStringLiteral("double_right_option"));
+            settings_.pttHotkey = msg.value(QStringLiteral("pttHotkey")).toString(QStringLiteral("right_option"));
             settings_.triggerMode = msg.value(QStringLiteral("triggerMode")).toString(QStringLiteral("toggle"));
             settings_.secondaryHotkey = msg.value(QStringLiteral("secondaryHotkey")).toString(QStringLiteral("off"));
             settings_.secondaryAction = msg.value(QStringLiteral("secondaryAction")).toString(QStringLiteral("agent"));
