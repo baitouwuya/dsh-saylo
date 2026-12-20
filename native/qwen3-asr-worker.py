@@ -35,14 +35,52 @@ def resolve_torch_model_id(model_id: str) -> str:
     return model_id.strip() or "Qwen/Qwen3-ASR-1.7B"
 
 
+def extract_clean_hotwords(context: str) -> str:
+    """Keep only pure vocabulary terms from structured metadata prompts so Qwen3-ASR
+    never hallucinates key-value labels like 'Apps:', 'Window:', 'UI:', or 'Session:'."""
+    raw = str(context or "").strip()
+    if not raw:
+        return ""
+    for part in raw.split(";"):
+        piece = part.strip()
+        if piece.lower().startswith("terms:"):
+            terms = [t.strip() for t in piece[6:].split(",") if t.strip() and len(t.strip()) <= 24]
+            if terms:
+                return ", ".join(terms[:8])
+    return ""
+
+
+def join_transcript_parts(committed: str, current: str) -> str:
+    a = committed.strip()
+    b = current.strip()
+    if not a:
+        return b
+    if not b:
+        return a
+    # Avoid duplicating a short overlap tail across a rolling window commit boundary.
+    max_ov = min(len(a), len(b), 12)
+    for k in range(max_ov, 1, -1):
+        if a.endswith(b[:k]):
+            b = b[k:].lstrip()
+            break
+    if not b:
+        return a
+    if a[-1].isascii() and a[-1].isalnum() and b[0].isascii() and b[0].isalnum():
+        return f"{a} {b}"
+    return f"{a}{b}"
+
+
 @dataclass
 class TorchStreamState:
     context: str = ""
     language: str | None = None
     chunk_size_sec: float = 0.85
+    max_window_sec: float = 22.0
     chunks: list[np.ndarray] = field(default_factory=list)
-    total_samples: int = 0
+    window_samples: int = 0
     last_infer_samples: int = 0
+    committed_text: str = ""
+    window_text: str = ""
     text: str = ""
     stable_text: str = ""
 
@@ -76,16 +114,30 @@ class TorchQwenSession:
         if pcm.size == 0:
             return SimpleNamespace(text="", language=None)
         audio = np.asarray(pcm, dtype=np.float32)
-        kwargs: dict = {"audio": (audio, SAMPLE_RATE), "language": language}
-        if self._accepts_context and context:
-            kwargs["context"] = context
-        with self._torch.inference_mode():
-            results = self._model.transcribe(**kwargs)
-        first = results[0] if isinstance(results, (list, tuple)) and results else results
-        return SimpleNamespace(
-            text=str(getattr(first, "text", "") or "").strip(),
-            language=getattr(first, "language", None),
-        )
+        clean_ctx = extract_clean_hotwords(context)
+        # Slice very long utterances into <=26s chunks so attention & max_new_tokens never saturate.
+        max_chunk = int(SAMPLE_RATE * 26.0)
+        if audio.size <= max_chunk:
+            pieces = [audio]
+        else:
+            step = int(SAMPLE_RATE * 25.0)
+            pieces = [audio[i : i + max_chunk] for i in range(0, audio.size, step)]
+        combined = ""
+        detected_lang = None
+        for piece in pieces:
+            if piece.size < int(SAMPLE_RATE * 0.08):
+                continue
+            kwargs: dict = {"audio": (piece, SAMPLE_RATE), "language": language}
+            if self._accepts_context and clean_ctx:
+                kwargs["context"] = clean_ctx
+            with self._torch.inference_mode():
+                results = self._model.transcribe(**kwargs)
+            first = results[0] if isinstance(results, (list, tuple)) and results else results
+            part = str(getattr(first, "text", "") or "").strip()
+            if detected_lang is None:
+                detected_lang = getattr(first, "language", None)
+            combined = join_transcript_parts(combined, part)
+        return SimpleNamespace(text=combined, language=detected_lang)
 
     def init_streaming(
         self,
@@ -95,35 +147,49 @@ class TorchQwenSession:
         finalization_mode: str = "accuracy",
         language: str | None = None,
     ) -> TorchStreamState:
-        _ = (unfixed_chunk_num, finalization_mode)
+        _ = (context, unfixed_chunk_num, finalization_mode)
+        # Keep live streaming context empty so autoregressive decoding never echoes metadata
+        # labels into partial captions; post-ASR LLM polish applies full app/term context.
         return TorchStreamState(
-            context=context,
+            context="",
             language=language,
-            chunk_size_sec=max(0.65, min(1.5, float(chunk_size_sec or 0.85))),
+            chunk_size_sec=max(0.75, min(1.5, float(chunk_size_sec or 0.9))),
         )
 
     def feed_audio(self, pcm: np.ndarray, state: TorchStreamState) -> TorchStreamState:
         if pcm.size > 0:
             chunk = np.asarray(pcm, dtype=np.float32)
             state.chunks.append(chunk)
-            state.total_samples += int(chunk.size)
+            state.window_samples += int(chunk.size)
             step = int(SAMPLE_RATE * state.chunk_size_sec)
-            if state.total_samples >= int(SAMPLE_RATE * 0.35) and (state.total_samples - state.last_infer_samples) >= step:
+            max_win = int(SAMPLE_RATE * state.max_window_sec)
+            if state.window_samples >= int(SAMPLE_RATE * 0.35) and (state.window_samples - state.last_infer_samples) >= step:
                 full = np.concatenate(state.chunks)
-                res = self.transcribe(full, context=state.context, language=state.language)
-                state.last_infer_samples = state.total_samples
+                res = self.transcribe(full, context="", language=state.language)
+                state.last_infer_samples = state.window_samples
                 if res.text:
-                    state.text = res.text
-                    state.stable_text = res.text
+                    state.window_text = res.text
+                    state.text = join_transcript_parts(state.committed_text, state.window_text)
+                    state.stable_text = state.text
+                # Roll the active window at 22s so long monologues stay fast and never stall.
+                if state.window_samples >= max_win:
+                    state.committed_text = state.text
+                    carry_len = int(SAMPLE_RATE * 0.6)
+                    carry = full[-carry_len:] if full.size > carry_len else np.zeros(0, dtype=np.float32)
+                    state.chunks = [carry] if carry.size > 0 else []
+                    state.window_samples = int(carry.size)
+                    state.last_infer_samples = int(carry.size)
+                    state.window_text = ""
         return state
 
     def finish_streaming(self, state: TorchStreamState) -> TorchStreamState:
-        if state.total_samples > 0 and state.total_samples > state.last_infer_samples:
+        if state.window_samples > 0 and state.window_samples > state.last_infer_samples:
             full = np.concatenate(state.chunks)
-            res = self.transcribe(full, context=state.context, language=state.language)
-            state.last_infer_samples = state.total_samples
-            state.text = res.text
-            state.stable_text = res.text
+            res = self.transcribe(full, context="", language=state.language)
+            state.last_infer_samples = state.window_samples
+            state.window_text = res.text
+            state.text = join_transcript_parts(state.committed_text, state.window_text)
+            state.stable_text = state.text
         return state
 
     def close(self) -> None:
@@ -357,13 +423,19 @@ def main() -> None:
                 streams.clear()
                 already_filtered = msg.get("alreadyFiltered") is True
                 denoiser_active = not already_filtered and (noise or lock) and audio_filter.start_stream_denoiser()
-                asr_state = s.init_streaming(
-                    context=context,
-                    chunk_size_sec=chunk_sec,
-                    unfixed_chunk_num=1,
-                    finalization_mode="accuracy",
-                    language=language,
-                )
+                # Keep live streaming context empty so Qwen3-ASR never echoes 'Apps:/Window:/UI:'
+                # metadata into partial captions or poisons prefix decoding on long monologues.
+                # Post-ASR LLM polish still receives the full app/screen/lexicon context.
+                stream_kwargs: dict = {
+                    "context": "",
+                    "chunk_size_sec": max(1.1, chunk_sec),
+                    "unfixed_chunk_num": 2,
+                    "finalization_mode": "accuracy",
+                    "language": language,
+                }
+                if "unfixed_token_num" in inspect.signature(s.init_streaming).parameters:
+                    stream_kwargs["unfixed_token_num"] = 6
+                asr_state = s.init_streaming(**stream_kwargs)
                 streams[stream_id] = StreamEntry(
                     asr_state=asr_state,
                     context=context,
@@ -495,7 +567,11 @@ def main() -> None:
                 else:
                     s, load_sec = ensure_session(model_id)
                     t1 = time.perf_counter()
-                    result = s.transcribe(pcm if filtered is None else filtered.pcm, context=context, language=language)
+                    result = s.transcribe(
+                        pcm if filtered is None else filtered.pcm,
+                        context=extract_clean_hotwords(context),
+                        language=language,
+                    )
                     infer_sec = time.perf_counter() - t1
                     emit({
                         "id": req_id,
