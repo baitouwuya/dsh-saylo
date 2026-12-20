@@ -296,3 +296,49 @@ test('short single-word utterance gated by live VAD flushes full denoised audio 
   assert.equal(f.asr.sent[1].pcmBase64, Buffer.concat([pcm(7), pcm(9)]).toString('base64'))
   assert.deepEqual(f.pasted, ['release'])
 })
+
+test('speculative parallel polish launches during pause and is reused at finish without a second LLM call', async t => {
+  let llmCalls = 0
+  let rustStep = 0
+  const f = fixture(t, {
+    settings: { dictationPolish: true, autoStopOnPause: false },
+    rustReply: m => {
+      if (m.cmd === 'stream_finish') return accepted
+      rustStep++
+      return rustStep === 1
+        ? { pcmBase64: b64(7), speechDetected: true, isSpeaking: true, trailingSilenceMs: 0, endpointReached: false }
+        : { pcmBase64: b64(8), speechDetected: true, isSpeaking: false, trailingSilenceMs: 450, endpointReached: false }
+    },
+    asrReply: m => m.cmd === 'stream_chunk' ? { text: '今天天气很不错啊' } : { text: '今天天气很不错啊。' },
+  })
+  // Inject a mock LLM onto the voice ctx via prepareCall
+  const origBegin = f.voice.begin
+  const llm = {
+    async prepareCall(route) {
+      llmCalls++
+      return {
+        config: route,
+        async *stream() {
+          yield { type: 'text-delta', text: '今天天气很不错。' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        },
+      }
+    },
+  }
+  // Create a voice instance with llm available on ctx
+  const ctx2 = new EventEmitter()
+  ctx2.get = k => k === 'llm' ? llm : undefined
+  ctx2.speechController = { catalog: () => ({ providers: [{ id: QWEN_PROVIDER_ID, preparation: { phase: 'ready' } }] }) }
+  const pasted2 = []
+  const v2 = createVoice(ctx2, { current() {}, stop() {}, send: assert.fail }, () => f.options, undefined, undefined, f.stt, undefined, f.audioCore)
+  const id = v2.begin()
+  v2.pushChunk(id, pcm(1), context)
+  await tick(); await tick()
+  v2.pushChunk(id, pcm(2), context)
+  await tick(); await tick()
+  assert.equal(llmCalls, 1) // Speculative polish already launched before F5 release!
+  await v2.submitAudioBuffer(id, Buffer.alloc(6400), 'pcm', context, text => pasted2.push(text), pcm(3))
+  assert.equal(llmCalls, 1) // Reused speculative polish — zero second LLM call!
+  assert.deepEqual(pasted2, ['今天天气很不错。'])
+  void origBegin
+})

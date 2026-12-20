@@ -191,18 +191,21 @@ import IOKit.hidsystem
         case "island_result":
             let title = (msg["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let text = (msg["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let streaming = msg["streaming"] as? Bool ?? false
             guard !text.isEmpty else { return }
             hideTimer?.invalidate()
             hideTimer = nil
             wasActive = false
-            state = "idle"
-            dictationFlow = false
-            directivePhase = .none
-            directiveText = ""
-            directiveSelectionRewrite = false
-            directiveReadOnlySelection = false
-            sound.play(.done)
-            panel.showResultCard(title: title.isEmpty ? "声落处理结果" : title, text: text)
+            if !streaming {
+                state = "idle"
+                dictationFlow = false
+                directivePhase = .none
+                directiveText = ""
+                directiveSelectionRewrite = false
+                directiveReadOnlySelection = false
+                sound.play(.done)
+            }
+            panel.showResultCard(title: title.isEmpty ? "声落处理结果" : title, text: text, streaming: streaming)
         case "paste_text":
             guard let id = msg["id"] as? String, let text = msg["text"] as? String, !text.isEmpty else {
                 return send(["type": "error", "code": "protocol_error", "message": "Invalid paste command"])
@@ -481,6 +484,7 @@ import IOKit.hidsystem
 
     private func release(_ from: String, selectionDirect: Bool = false) {
         guard source == from, !releasing else { return }
+        let wasToggle = toggleLatched && !selectionDirect
         releasing = true
         toggleLatched = false
         readyCueTimer?.invalidate()
@@ -491,7 +495,9 @@ import IOKit.hidsystem
         startCooldown()
         // Switch immediately to transcribing UI so the user gets 0ms confirmation that F5 stopped capture.
         render()
-        capture.release { [weak self] result in
+        // Toggle mode (tap-to-stop) only needs a crisp 45ms tail since the user already finished speaking
+        // before pressing F5; hold-to-talk keeps a 145ms tail to protect trailing consonants on lift.
+        capture.release(tailMs: wasToggle ? 45 : 145) { [weak self] result in
             guard let self else { return }
             releasing = false
             source = nil

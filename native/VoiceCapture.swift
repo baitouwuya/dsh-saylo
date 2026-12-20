@@ -337,7 +337,7 @@ final class SoftAGC: @unchecked Sendable {
         return samples.splitDirective()
     }
 
-    func release(_ callback: @escaping ((full: Data, tail: Data)?) -> Void) {
+    func release(tailMs: Int = 150, _ callback: @escaping ((full: Data, tail: Data)?) -> Void) {
         guard tail == nil, let press else { return }
         guard samples.acceptsRelease(held: ProcessInfo.processInfo.systemUptime - press) else {
             cancel()
@@ -345,7 +345,7 @@ final class SoftAGC: @unchecked Sendable {
             return
         }
         tail = Task {
-            do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+            do { try await Task.sleep(for: .milliseconds(max(20, tailMs))) } catch { return }
             guard !Task.isCancelled else { return }
             let result = samples.finishWithTail()
             endHold()

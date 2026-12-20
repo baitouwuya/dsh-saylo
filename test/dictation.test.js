@@ -186,4 +186,15 @@ test('selectionDirect rewrites selected text with any natural instruction and ne
   }, defaults, new AbortController().signal, {}, { selectionDirect: true, readOnlyDisplay: true })
   assert.deepEqual(explained, { text: expText, mode: 'rewrite' })
   assert.match(readOnlyCtx.calls[0].system, /不可编辑的只读文字/)
+
+  // Verify streaming onDelta emits unwrapped partial text for Dynamic Island live streaming.
+  const deltas = []
+  await dictate(readOnlyCtx, '解释一下', {
+    appName: 'Safari', windowTitle: 'Docs', screenLines: [], surroundingText: '', selectedText: 'CAM++', isEditableText: false,
+  }, defaults, new AbortController().signal, {}, {
+    selectionDirect: true,
+    readOnlyDisplay: true,
+    onDelta: text => deltas.push(text),
+  })
+  assert.deepEqual(deltas, [expText])
 })

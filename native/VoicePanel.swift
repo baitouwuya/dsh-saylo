@@ -696,17 +696,20 @@ private final class PassthroughView: NSView {
         return result
     }
 
-    func showResultCard(title: String, text: String) {
+    func showResultCard(title: String, text: String, streaming: Bool = false) {
         let activeScreen = barScreen ?? NSScreen.main ?? NSScreen.screens.first
         guard let visible = activeScreen?.visibleFrame else { return }
+        let alreadyOpen = mode == .resultCard && isVisible
         animation?.invalidate()
         animation = nil
-        removeResultOutsideMonitor()
 
         mode = .resultCard
         resultFullText = text
-        resultCopyResetTimer?.invalidate()
-        resultCopyLabel.stringValue = "复制"
+        if !alreadyOpen {
+            removeResultOutsideMonitor()
+            resultCopyResetTimer?.invalidate()
+            resultCopyLabel.stringValue = "复制"
+        }
         assistantGlass.isHidden = true
         barShadow.isHidden = true
         badgeShadow.isHidden = true
@@ -731,47 +734,55 @@ private final class PassthroughView: NSView {
             width: stageW,
             height: stageH
         )
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         setFrame(stageRect, display: true, animate: false)
 
         let cardRect = NSRect(x: pad, y: pad, width: cardW, height: cardH)
         resultShadow.frame = cardRect
         resultGlass.frame = NSRect(origin: .zero, size: cardRect.size)
+        resultGlass.layer?.borderColor = (streaming ? NSColor.systemPurple : NSColor.systemMint).withAlphaComponent(0.6).cgColor
         resultTint.frame = resultGlass.bounds
         resultIcon.frame = NSRect(x: 14, y: cardH - 27, width: 15, height: 15)
         resultCloseBtn.frame = NSRect(x: cardW - 34, y: cardH - 32, width: 24, height: 24)
         resultCopyBtn.frame = NSRect(x: cardW - 102, y: cardH - 31, width: 60, height: 22)
         resultCopyLabel.frame = NSRect(x: 0, y: 3, width: 60, height: 16)
         resultTitle.frame = NSRect(x: 34, y: cardH - 28, width: max(80, cardW - 144), height: 17)
-        resultTitle.stringValue = title
+        resultTitle.stringValue = streaming ? "\(title) · 生成中…" : title
         resultDivider.frame = NSRect(x: 14, y: cardH - headerH, width: cardW - 28, height: 1)
         resultScroll.frame = NSRect(x: 14, y: 10, width: cardW - 28, height: bodyH - 4)
         resultTextView.frame = NSRect(x: 0, y: 0, width: cardW - 28, height: bodyH - 4)
         resultTextView.textStorage?.setAttributedString(attr)
-        resultTextView.scrollToBeginningOfDocument(nil)
-
-        let targetY = resultShadow.frame.origin.y
-        resultShadow.frame.origin.y = targetY + 10
-        alphaValue = 0
-        orderFrontRegardless()
-        displayIfNeeded()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.20
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            animator().alphaValue = 1
-            resultShadow.animator().frame.origin.y = targetY
+        if !alreadyOpen {
+            resultTextView.scrollToBeginningOfDocument(nil)
         }
+        CATransaction.commit()
 
-        resultOutsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
-            DispatchQueue.main.async {
-                guard let self, self.isShowingResultCard else { return }
-                let cardInScreen = NSRect(
-                    x: self.frame.origin.x + self.resultShadow.frame.origin.x,
-                    y: self.frame.origin.y + self.resultShadow.frame.origin.y,
-                    width: self.resultShadow.frame.width,
-                    height: self.resultShadow.frame.height
-                )
-                if !cardInScreen.contains(NSEvent.mouseLocation) {
-                    self.dismissResultCard()
+        if !alreadyOpen {
+            let targetY = resultShadow.frame.origin.y
+            resultShadow.frame.origin.y = targetY + 10
+            alphaValue = 0
+            orderFrontRegardless()
+            displayIfNeeded()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                animator().alphaValue = 1
+                resultShadow.animator().frame.origin.y = targetY
+            }
+
+            resultOutsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self, self.isShowingResultCard else { return }
+                    let cardInScreen = NSRect(
+                        x: self.frame.origin.x + self.resultShadow.frame.origin.x,
+                        y: self.frame.origin.y + self.resultShadow.frame.origin.y,
+                        width: self.resultShadow.frame.width,
+                        height: self.resultShadow.frame.height
+                    )
+                    if !cardInScreen.contains(NSEvent.mouseLocation) {
+                        self.dismissResultCard()
+                    }
                 }
             }
         }

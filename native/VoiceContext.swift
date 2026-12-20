@@ -14,6 +14,12 @@ import Vision
             guard var context = WindowContext.frontmost() else { return }
             await self?.store(context)
             guard !Task.isCancelled else { return }
+            // Launch ScreenCaptureKit + Vision OCR in parallel with AX focus inspection
+            // (discarding OCR immediately if AX reveals a password field).
+            let shouldOcr = screenContext && !context.isDshFrontmost && context.windowId != nil && CGPreflightScreenCaptureAccess()
+            let winId = context.windowId
+            let winPid = context.pid
+            async let ocrTask: [String] = shouldOcr && winId != nil ? recognizeWindow(winId!, pid: winPid) : []
             let canReadScreen = context.readFocus()
             guard !Task.isCancelled else { return }
             await self?.store(context, update: update)
@@ -21,9 +27,10 @@ import Vision
                 context.readTitle()
                 await self?.store(context)
             }
-            guard canReadScreen, screenContext, !context.isSecureField, !context.isDshFrontmost,
-                  let id = context.windowId, CGPreflightScreenCaptureAccess(), !Task.isCancelled else { return }
-            context.screenLines = await recognizeWindow(id, pid: context.pid)
+            guard canReadScreen, shouldOcr, !context.isSecureField, !Task.isCancelled else { return }
+            let lines = await ocrTask
+            guard !Task.isCancelled, !lines.isEmpty else { return }
+            context.screenLines = lines
             await self?.store(context)
         }
     }
