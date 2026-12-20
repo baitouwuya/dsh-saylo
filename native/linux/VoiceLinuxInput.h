@@ -211,6 +211,12 @@ private:
     }
 
     static bool looksLikeKeyboard(int fd) {
+        char nameBuf[256]{};
+        if (ioctl(fd, EVIOCGNAME(sizeof(nameBuf)), nameBuf) >= 0) {
+            const QString devName = QString::fromUtf8(nameBuf).toLower();
+            // Skip ydotool's virtual uinput keyboard so our own Ctrl+C/Ctrl+V probes never echo back.
+            if (devName.contains(QStringLiteral("ydotool"))) return false;
+        }
         uint8_t evBits[(EV_MAX / 8) + 1]{};
         if (ioctl(fd, EVIOCGBIT(0, sizeof(evBits)), evBits) < 0) return false;
         if (!isBitSet(evBits, EV_KEY)) return false;

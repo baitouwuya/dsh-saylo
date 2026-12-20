@@ -14,7 +14,7 @@ if (process.platform !== 'linux') {
 
 const pkgFlags = execFileSync(
   'pkg-config',
-  ['--cflags', '--libs', 'Qt6Widgets', 'Qt6Gui', 'Qt6Core', 'Qt6Network', 'libpulse-simple'],
+  ['--cflags', '--libs', 'Qt6Widgets', 'Qt6Gui', 'Qt6Core', 'Qt6Network', 'Qt6DBus', 'libpulse-simple'],
   { encoding: 'utf8' },
 ).trim().split(/\s+/).filter(Boolean)
 

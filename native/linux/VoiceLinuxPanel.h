@@ -114,7 +114,8 @@ public:
             hideIsland();
             return;
         }
-        if (state == QStringLiteral("preparing") || state == QStringLiteral("listening")) {
+        if (state == QStringLiteral("preparing") || state == QStringLiteral("listening")
+            || state == QStringLiteral("dictating")) {
             statusMessage_.clear();
             if (state == QStringLiteral("preparing")) partialText_.clear();
         }
@@ -180,16 +181,20 @@ protected:
         p.setPen(QPen(accentColor(), 1.4));
         p.drawPath(mainPath);
 
-        // Left indicator: animated 5-bar waveform when listening/directive, pulsing dot otherwise.
+        // Left indicator: animated 5-bar waveform while capturing speech, pulsing dot otherwise.
         const int iconX = mainX + 14;
         const int centerY = y + pillH / 2;
-        if (state_ == QStringLiteral("listening") || state_ == QStringLiteral("directive")) {
+        const bool isCapturing = (state_ == QStringLiteral("listening")
+                               || state_ == QStringLiteral("dictating")
+                               || state_ == QStringLiteral("directive"));
+        if (isCapturing) {
             p.setPen(Qt::NoPen);
             p.setBrush(accentColor());
+            static constexpr float barWeights[5] = {0.62f, 0.88f, 1.00f, 0.84f, 0.58f};
             for (int i = 0; i < 5; ++i) {
-                const float wave = 0.35f + 0.65f * std::abs(std::sin(phase_ * 2.2f + i * 0.9f));
-                const float amp = std::max(0.22f, smoothedLevel_) * wave;
-                const int barH = std::max(4, static_cast<int>(4 + amp * 16));
+                const float wave = 0.30f + 0.70f * std::abs(std::sin(phase_ * 2.4f + i * 0.85f));
+                const float amp = std::max(0.24f, smoothedLevel_) * wave * barWeights[i];
+                const int barH = std::max(4, static_cast<int>(4 + amp * 18));
                 p.drawRoundedRect(QRectF(iconX + i * 5, centerY - barH / 2.0, 3.0, barH), 1.5, 1.5);
             }
         } else {
@@ -208,9 +213,9 @@ protected:
         p.setFont(f);
         p.setPen(QColor(242, 246, 255));
         const QString text = displayText();
-        const bool showCancel = (state_ == QStringLiteral("listening") || state_ == QStringLiteral("preparing")
-                              || state_ == QStringLiteral("directive") || state_ == QStringLiteral("polishing")
-                              || state_ == QStringLiteral("transcribing"));
+        const bool showCancel = (state_ == QStringLiteral("listening") || state_ == QStringLiteral("dictating")
+                              || state_ == QStringLiteral("preparing") || state_ == QStringLiteral("directive")
+                              || state_ == QStringLiteral("polishing") || state_ == QStringLiteral("transcribing"));
         const int rightPad = showCancel ? 36 : 16;
         const QRectF textRect(iconX + 30, y, std::max(40, mainW - 44 - rightPad), pillH);
         p.drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft,
@@ -242,7 +247,8 @@ protected:
 
 private:
     QColor accentColor() const {
-        if (state_ == QStringLiteral("listening")) return QColor(94, 234, 212);      // mint/teal
+        if (state_ == QStringLiteral("listening") || state_ == QStringLiteral("dictating"))
+            return QColor(94, 234, 212);                                             // mint/teal
         if (state_ == QStringLiteral("directive")) return QColor(196, 152, 255);     // violet
         if (state_ == QStringLiteral("preparing")) return QColor(250, 204, 21);      // amber
         if (state_ == QStringLiteral("polishing") || state_ == QStringLiteral("transcribing"))
@@ -254,12 +260,13 @@ private:
     }
 
     QString displayText() const {
-        if (!partialText_.isEmpty() && (state_ == QStringLiteral("listening")
+        if (!partialText_.isEmpty() && (state_ == QStringLiteral("listening") || state_ == QStringLiteral("dictating")
             || state_ == QStringLiteral("polishing") || state_ == QStringLiteral("transcribing"))) {
             return partialText_;
         }
         if (state_ == QStringLiteral("preparing")) return QStringLiteral("准备麦克风…");
-        if (state_ == QStringLiteral("listening")) return QStringLiteral("聆听中…");
+        if (state_ == QStringLiteral("listening") || state_ == QStringLiteral("dictating"))
+            return QStringLiteral("聆听中…");
         if (state_ == QStringLiteral("directive")) return QStringLiteral("请说出润色或翻译指令…");
         if (state_ == QStringLiteral("transcribing")) return QStringLiteral("转写中…");
         if (state_ == QStringLiteral("polishing")) return QStringLiteral("智能润色中…");

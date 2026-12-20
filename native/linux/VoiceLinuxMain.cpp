@@ -284,7 +284,7 @@ private:
 
         // If user holds a modifier-only primary key (Right Ctrl / Right Alt / Right Shift / etc.)
         // and presses another key (e.g. Right Ctrl + C), treat it as a normal shortcut and cancel silently.
-        if (!primaryMatched && primaryKeyDown_ && activeHold_
+        if (!primaryMatched && primaryKeyDown_ && activeHold_ && !probingSelection_
             && primaryHk_.isModifierOnly && !directivePhase_ && !selectionDirectMode_) {
             cancelActive(true, false);
             return;
@@ -377,9 +377,20 @@ private:
 
     void onPrimaryHoldThreshold() {
         if (!primaryKeyDown_ || !activeHold_ || !activeToggleMode_) return;
-        // User held F5 >= 350ms!
+        // User held primary key >= 350ms!
+        // Run active non-destructive Ctrl+C selection probe ONLY here (never on normal tap, never stale PRIMARY!).
+        // Skip Ctrl+C probe if Shift is physically held (avoids triggering Ctrl+Shift+C DevTools in browsers).
+        const bool shiftHeld = (primaryHk_.keyCode == KEY_LEFTSHIFT || primaryHk_.keyCode == KEY_RIGHTSHIFT || primaryHk_.needShift);
+        if (!shiftHeld) {
+            probingSelection_ = true;
+            const QString sel = ClipboardAndContext::probeActiveSelection(activeContext_.appName, activeContext_.isSecureField);
+            probingSelection_ = false;
+            if (!sel.trimmed().isEmpty()) {
+                activeContext_.selectedText = sel;
+            }
+        }
         if (!activeContext_.selectedText.trimmed().isEmpty()) {
-            // Hold-to-Rewrite / Read-Only Selection Card: single phase until release!
+            // Hold-to-Rewrite (editable input box) or Streaming Dynamic Island Markdown Card (read-only)!
             selectionDirectMode_ = true;
             directivePhase_ = false;
             sound_.play(SoundCues::Cue::Directive);
@@ -395,7 +406,7 @@ private:
     }
 
     void startCapture(const QString &intent, const QString &source, bool holdMode) {
-        activeContext_ = ClipboardAndContext::captureContext();
+        activeContext_ = ClipboardAndContext::captureContext(false);
         activeHold_ = true;
         activeToggleMode_ = !holdMode;
         directivePhase_ = false;
@@ -517,6 +528,7 @@ private:
     bool chunkContextSent_ = false;
     bool primaryKeyDown_ = false;
     bool secondaryKeyDown_ = false;
+    bool probingSelection_ = false;
     qint64 lastPrimaryDownMs_ = 0;
     qint64 lastStandaloneHistoryMs_ = 0;
     QString activeHoldId_;

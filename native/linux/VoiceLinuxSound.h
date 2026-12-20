@@ -1,17 +1,16 @@
 #pragma once
 
-#include <QDir>
-#include <QFile>
-#include <QProcess>
-#include <QStandardPaths>
-#include <QString>
-#include <QStringList>
+#include <pulse/simple.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <thread>
 #include <vector>
 
 namespace saylo {
 
+// Crisp, subtle acoustic studio chimes (warm soft-marimba / frosted-glass envelope)
+// played directly through PipeWire/PulseAudio with zero subprocess latency.
 class SoundCues {
 public:
     enum class Cue {
@@ -26,106 +25,104 @@ public:
 
     void play(Cue cue) {
         if (!enabled) return;
-        const QString path = resolveCuePath(cue);
-        if (path.isEmpty()) return;
-        if (!QStandardPaths::findExecutable(QStringLiteral("paplay")).isEmpty()) {
-            QProcess::startDetached(QStringLiteral("paplay"), {QStringLiteral("--volume=36000"), path});
-        } else if (!QStandardPaths::findExecutable(QStringLiteral("pw-play")).isEmpty()) {
-            QProcess::startDetached(QStringLiteral("pw-play"), {QStringLiteral("--volume=0.55"), path});
-        }
+        std::vector<int16_t> pcm = synth(cue);
+        if (pcm.empty()) return;
+        std::thread([samples = std::move(pcm)]() {
+            pa_sample_spec ss{};
+            ss.format = PA_SAMPLE_S16LE;
+            ss.rate = kSampleRate;
+            ss.channels = 1;
+            int err = 0;
+            pa_simple *pa = pa_simple_new(
+                nullptr, "DSH-Saylo", PA_STREAM_PLAYBACK, nullptr, "Earcon", &ss, nullptr, nullptr, &err
+            );
+            if (!pa) return;
+            pa_simple_write(pa, samples.data(), samples.size() * sizeof(int16_t), &err);
+            pa_simple_drain(pa, &err);
+            pa_simple_free(pa);
+        }).detach();
     }
 
 private:
-    static QString resolveCuePath(Cue cue) {
-        QStringList candidates;
-        switch (cue) {
-            case Cue::Ready:
-                candidates = {
-                    QStringLiteral("/usr/share/sounds/ocean/stereo/message-new-instant.oga"),
-                    QStringLiteral("/usr/share/sounds/freedesktop/stereo/message-new-instant.oga"),
-                    QStringLiteral("/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga"),
-                };
-                break;
-            case Cue::Directive:
-                candidates = {
-                    QStringLiteral("/usr/share/sounds/ocean/stereo/dialog-information.oga"),
-                    QStringLiteral("/usr/share/sounds/freedesktop/stereo/dialog-information.oga"),
-                };
-                break;
-            case Cue::Done:
-                candidates = {
-                    QStringLiteral("/usr/share/sounds/ocean/stereo/complete.oga"),
-                    QStringLiteral("/usr/share/sounds/freedesktop/stereo/complete.oga"),
-                    QStringLiteral("/usr/share/sounds/freedesktop/stereo/message.oga"),
-                };
-                break;
-            case Cue::Cancel:
-                candidates = {
-                    QStringLiteral("/usr/share/sounds/ocean/stereo/audio-volume-change.oga"),
-                    QStringLiteral("/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga"),
-                };
-                break;
-            case Cue::Error:
-                candidates = {
-                    QStringLiteral("/usr/share/sounds/ocean/stereo/dialog-error.oga"),
-                    QStringLiteral("/usr/share/sounds/freedesktop/stereo/dialog-error.oga"),
-                };
-                break;
+    static constexpr int kSampleRate = 48000;
+    static constexpr double kPi = 3.14159265358979323846;
+
+    struct ToneNote {
+        double freq;
+        double startSec;
+        double durSec;
+        double amp;
+        double decay;
+        double overtone;
+    };
+
+    static std::vector<int16_t> renderNotes(const std::vector<ToneNote> &notes) {
+        double totalSec = 0.0;
+        for (const auto &n : notes) {
+            totalSec = std::max(totalSec, n.startSec + n.durSec);
         }
-        for (const QString &p : candidates) {
-            if (QFile::exists(p)) return p;
+        const int totalSamples = static_cast<int>(totalSec * kSampleRate) + 480;
+        std::vector<double> mix(static_cast<size_t>(totalSamples), 0.0);
+
+        for (const auto &n : notes) {
+            const int startIdx = static_cast<int>(n.startSec * kSampleRate);
+            const int len = static_cast<int>(n.durSec * kSampleRate);
+            const double attackSec = 0.0045;
+            for (int i = 0; i < len && (startIdx + i) < totalSamples; ++i) {
+                const double t = static_cast<double>(i) / kSampleRate;
+                const double attack = t < attackSec ? 0.5 * (1.0 - std::cos(kPi * t / attackSec)) : 1.0;
+                const double release = (i > len - 320) ? static_cast<double>(len - i) / 320.0 : 1.0;
+                const double env = attack * release * std::exp(-n.decay * t);
+                // Warm fundamental + gentle woody 2nd harmonic + airy soft 3rd harmonic that fades quickly.
+                const double body = std::sin(2.0 * kPi * n.freq * t)
+                    + n.overtone * std::exp(-n.decay * 1.9 * t) * std::sin(4.0 * kPi * n.freq * t)
+                    + (n.overtone * 0.25) * std::exp(-n.decay * 3.2 * t) * std::sin(6.0 * kPi * n.freq * t);
+                mix[static_cast<size_t>(startIdx + i)] += body * env * n.amp;
+            }
         }
-        return ensureSynthWav(cue);
+
+        std::vector<int16_t> out(static_cast<size_t>(totalSamples));
+        for (int i = 0; i < totalSamples; ++i) {
+            const double clamped = std::clamp(mix[static_cast<size_t>(i)], -0.95, 0.95);
+            out[static_cast<size_t>(i)] = static_cast<int16_t>(clamped * 32767.0);
+        }
+        return out;
     }
 
-    static QString ensureSynthWav(Cue cue) {
-        const QString dir = QDir::tempPath() + QStringLiteral("/dsh-saylo-earcons");
-        QDir().mkpath(dir);
-        QString name;
-        double f1 = 587.33, f2 = 880.0;
-        int durMs = 95;
+    static std::vector<int16_t> synth(Cue cue) {
         switch (cue) {
-            case Cue::Ready:     name = QStringLiteral("ready.wav");     f1 = 523.25; f2 = 783.99; durMs = 85;  break;
-            case Cue::Directive: name = QStringLiteral("directive.wav"); f1 = 659.25; f2 = 987.77; durMs = 100; break;
-            case Cue::Done:      name = QStringLiteral("done.wav");      f1 = 783.99; f2 = 1046.5; durMs = 110; break;
-            case Cue::Cancel:    name = QStringLiteral("cancel.wav");    f1 = 440.0;  f2 = 329.63; durMs = 80;  break;
-            case Cue::Error:     name = QStringLiteral("error.wav");     f1 = 293.66; f2 = 220.0;  durMs = 130; break;
+            case Cue::Ready:
+                // Soft rising wooden-glass two-note pop (Apple begin_record feel)
+                return renderNotes({
+                    {659.25, 0.000, 0.085, 0.20, 26.0, 0.16}, // E5
+                    {987.77, 0.042, 0.130, 0.22, 20.0, 0.14}, // B5
+                });
+            case Cue::Directive:
+                // Airy crystalline sparkle pair
+                return renderNotes({
+                    {783.99, 0.000, 0.095, 0.18, 22.0, 0.22}, // G5
+                    {1174.66, 0.046, 0.155, 0.20, 16.0, 0.20}, // D6
+                });
+            case Cue::Done:
+                // Warm, crisp positive chime (acknowledgment_sent feel)
+                return renderNotes({
+                    {880.00, 0.000, 0.090, 0.18, 24.0, 0.14},  // A5
+                    {1318.51, 0.048, 0.165, 0.21, 15.0, 0.16}, // E6
+                });
+            case Cue::Cancel:
+                // Gentle muted descending tap (end_record feel)
+                return renderNotes({
+                    {659.25, 0.000, 0.070, 0.14, 30.0, 0.10}, // E5
+                    {493.88, 0.038, 0.105, 0.13, 24.0, 0.08}, // B4
+                });
+            case Cue::Error:
+                // Subtle low double-tap
+                return renderNotes({
+                    {329.63, 0.000, 0.095, 0.18, 22.0, 0.12}, // E4
+                    {261.63, 0.070, 0.130, 0.18, 18.0, 0.10}, // C4
+                });
         }
-        const QString file = dir + QStringLiteral("/") + name;
-        if (QFile::exists(file)) return file;
-        constexpr int sr = 24000;
-        const int n = sr * durMs / 1000;
-        std::vector<int16_t> samples(n);
-        for (int i = 0; i < n; ++i) {
-            const double t = static_cast<double>(i) / sr;
-            const double progress = static_cast<double>(i) / n;
-            const double freq = progress < 0.45 ? f1 : f2;
-            const double env = std::sin(3.141592653589793 * progress) * std::exp(-2.2 * progress);
-            const double v = (0.7 * std::sin(2.0 * 3.141592653589793 * freq * t)
-                            + 0.25 * std::sin(4.0 * 3.141592653589793 * freq * t)) * env * 0.35;
-            samples[i] = static_cast<int16_t>(std::max(-1.0, std::min(1.0, v)) * 32767.0);
-        }
-        QFile out(file);
-        if (!out.open(QIODevice::WriteOnly)) return {};
-        const uint32_t dataSize = static_cast<uint32_t>(samples.size() * 2);
-        const uint32_t riffSize = 36 + dataSize;
-        const uint16_t pcmFmt = 1, channels = 1, blockAlign = 2, bits = 16;
-        const uint32_t fmtSize = 16, sampleRate = sr, byteRate = sr * 2;
-        out.write("RIFF", 4);
-        out.write(reinterpret_cast<const char *>(&riffSize), 4);
-        out.write("WAVEfmt ", 8);
-        out.write(reinterpret_cast<const char *>(&fmtSize), 4);
-        out.write(reinterpret_cast<const char *>(&pcmFmt), 2);
-        out.write(reinterpret_cast<const char *>(&channels), 2);
-        out.write(reinterpret_cast<const char *>(&sampleRate), 4);
-        out.write(reinterpret_cast<const char *>(&byteRate), 4);
-        out.write(reinterpret_cast<const char *>(&blockAlign), 2);
-        out.write(reinterpret_cast<const char *>(&bits), 2);
-        out.write("data", 4);
-        out.write(reinterpret_cast<const char *>(&dataSize), 4);
-        out.write(reinterpret_cast<const char *>(samples.data()), static_cast<qint64>(dataSize));
-        out.close();
-        return file;
+        return {};
     }
 };
 
