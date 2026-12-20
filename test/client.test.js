@@ -34,6 +34,7 @@ function desktop() {
     setTimeout: fn => { events.limit = fn }, clearTimeout: () => { delete events.limit },
     EventSource: class {
       constructor(url) { assert.equal(url, '/voice-enhance'); events.focus = this }
+      addEventListener(name, fn) { this[name] = fn }
       close() { delete events.focus }
     },
     navigator: { mediaDevices: { getUserMedia: async () => microphone } }, Blob, console,
@@ -65,9 +66,9 @@ function desktop() {
     } } } },
   }
   plugin.apply({ get: key => services[key], effect: fn => { effects.push(fn()) } })
-  function render() {
+  function render(slot = 'main', props = {}) {
     cursor = 0
-    const tree = slots.main.component(slots.main.options.inject()), all = []
+    const tree = slots[slot].component({ ...slots[slot].options.inject(), ...props }), all = []
     function walk(node) { if (node?.children) { all.push(node); node.children.forEach(walk) } }
     walk(tree)
     return { all, text: all.flatMap(el => el.children.filter(x => typeof x === 'string')).join(' '),
@@ -270,6 +271,10 @@ test('Qwen3-ASR model status card shows install progress, mirror toggle, one-cli
   assert.match(view.text, /已安装就绪.*2\.0 GB.*3\/3 就绪/)
   await view.button('立即预热加载').onClick()
   assert.deepEqual(f.calls.at(-1), { action: 'prewarm_qwen', model: 'mlx-community/Qwen3-ASR-1.7B-8bit' })
+  f.status.qwen.install = { state: 'error', targetModel: f.status.qwen.modelId, error: '模型已安装，但预热失败' }
+  view = f.render()
+  assert.match(view.text, /未就绪.*预热失败.*重试一键安装/)
+  assert.doesNotMatch(view.text, /已安装就绪/)
   f.dispose()
 })
 
@@ -323,4 +328,135 @@ test('npm update badge shows when newer version exists, expands details, support
   await view.button('关闭检测').onClick()
   assert.deepEqual(f.calls.at(-1), { action: 'settings', settings: { checkUpdates: false } })
   f.dispose()
+})
+
+function composer({ sampleRate = 16000, onRequest } = {}) {
+  const f = desktop(), inserted = [], active = [], calls = []
+  let processor, opened = 0, closed = 0
+  f.events.focus.config({ data: JSON.stringify({ enabled: true, replaceDshStt: true }) })
+  f.sandbox.btoa = btoa
+  f.sandbox.fetch = async (_, opts) => {
+    const body = JSON.parse(opts.body)
+    calls.push(body)
+    const reply = await onRequest?.(body)
+    return { ok: true, json: async () => reply ?? { streamId: 'mic', text: 'transcript' } }
+  }
+  const node = () => ({ connect() {}, disconnect() {} })
+  f.sandbox.window.AudioContext = class {
+    constructor() { opened++; this.sampleRate = sampleRate }
+    createMediaStreamSource() { return node() }
+    createScriptProcessor() { return processor = node() }
+    createGain() { return { ...node(), gain: {} } }
+    async close() { closed++ }
+  }
+  const view = () => f.render('conversation.input.activity', {
+    inputActions: { insertText: text => inserted.push(text) }, onActiveChange: value => active.push(value),
+  })
+  return {
+    ...f, calls, inserted, active, view, contexts: () => [opened, closed],
+    start: () => view().all.find(el => el.props.className === 've-cm-btn').props.onClick(),
+    feed: samples => processor.onaudioprocess?.({ inputBuffer: { getChannelData: () => samples } }),
+  }
+}
+
+test('composer seals capture, drains every queued chunk in order, then sends only the tail', async () => {
+  const gate = Promise.withResolvers()
+  let chunks = 0
+  const f = composer({ onRequest: ({ action }) => {
+    if (action === 'composer_chunk' && !chunks++) return gate.promise
+  } })
+  await f.start()
+  for (const value of [1, 2, 3]) f.feed(new Float32Array(6400).fill(value / 32768))
+  f.feed(new Float32Array([4 / 32768]))
+  await tick()
+  const done = f.view().button('完成').onClick()
+  f.feed(new Float32Array(6400))
+  assert.deepEqual(f.contexts(), [1, 1])
+  assert.equal(f.stopped(), 1)
+  assert.equal(chunks, 1)
+  gate.resolve({ endpointReached: true })
+  await done
+  assert.deepEqual(f.calls.map(x => x.action), ['composer_start', 'composer_chunk', 'composer_chunk', 'composer_chunk', 'composer_finish'])
+  const pcm = f.calls.slice(1).map(x => Buffer.from(x.pcmBase64, 'base64'))
+  assert.deepEqual(pcm.map(x => x.readInt16LE()), [1, 2, 3, 4])
+  assert.equal(pcm.at(-1).length, 2)
+  assert.deepEqual(f.inserted, ['transcript'])
+  f.dispose()
+})
+
+test('composer reports a chunk failure, drains accepted work and cancels instead of transcribing partial audio', async () => {
+  let chunks = 0
+  const f = composer({ onRequest: ({ action }) => {
+    if (action === 'composer_chunk' && !chunks++) throw new Error('chunk failed')
+  } })
+  await f.start()
+  f.feed(new Float32Array(6400)); f.feed(new Float32Array(6400))
+  await tick()
+  assert.deepEqual(f.calls.map(x => x.action), ['composer_start', 'composer_chunk', 'composer_chunk', 'composer_cancel'])
+  assert.match(f.view().text, /chunk failed/)
+  assert.deepEqual(f.inserted, [])
+  assert.equal(f.stopped(), 1)
+  f.dispose()
+})
+
+test('cancel during composer_start releases the late backend stream without touching the next job', async () => {
+  const gate = Promise.withResolvers()
+  let starts = 0
+  const f = composer({ onRequest: ({ action }) => {
+    if (action === 'composer_start' && !starts++) return gate.promise
+  } })
+  const pending = f.start()
+  assert.equal(f.view().button('完成').disabled, true)
+  f.view().button('×').onClick()
+  await f.start()
+  gate.resolve({ streamId: 'old' })
+  await pending
+  assert.deepEqual(f.calls.at(-1), { action: 'composer_cancel', streamId: 'old' })
+  assert.equal(f.view().button('完成').disabled, false)
+  assert.deepEqual(f.active, [true, false, true])
+  f.dispose()
+  assert.deepEqual(f.contexts(), [1, 1])
+  assert.equal(f.stopped(), 1)
+})
+
+test('late mic permission after cancel, finish or unmount stops all tracks without opening a graph', async () => {
+  for (const action of ['×', '完成', 'unmount']) {
+    const f = composer(), gate = Promise.withResolvers()
+    f.sandbox.navigator.mediaDevices.getUserMedia = () => gate.promise
+    const pending = f.start()
+    await tick()
+    if (action === 'unmount') f.dispose()
+    else f.view().button(action).onClick()
+    gate.resolve({ getTracks: () => [...f.microphone.getTracks(), ...f.microphone.getTracks()] })
+    await pending
+    assert.equal(f.stopped(), 2)
+    assert.deepEqual(f.contexts(), [0, 0])
+    assert.deepEqual(f.calls.map(x => x.action), ['composer_start', 'composer_cancel'])
+    if (action !== 'unmount') f.dispose()
+  }
+})
+
+test('composer resampling preserves sample count and interpolation across callback boundaries', async () => {
+  for (const sampleRate of [48000, 44100]) {
+    const f = composer({ sampleRate })
+    await f.start()
+    const samples = Float32Array.from({ length: 4096 * 3 }, (_, i) => i / 32768)
+    for (let i = 0; i < samples.length; i += 4096) f.feed(samples.subarray(i, i + 4096))
+    await f.view().button('完成').onClick()
+    const tail = Buffer.from(f.calls.at(-1).pcmBase64, 'base64')
+    assert.equal(tail.length / 2, Math.floor((samples.length - 1) * 16000 / sampleRate) + 1)
+    for (let i = 0; i < tail.length / 2; i++) assert.equal(tail.readInt16LE(i * 2), Math.floor(i * sampleRate / 16000))
+    f.dispose()
+  }
+})
+
+test('unmount while recording a shortcut removes its key and blur listeners', async () => {
+  const f = desktop(), listeners = new Set()
+  f.sandbox.window.addEventListener = (event, fn) => listeners.add(fn)
+  f.sandbox.window.removeEventListener = (event, fn) => listeners.delete(fn)
+  f.render(); await tick()
+  f.render().button('录制按键').onClick({ preventDefault() {}, stopPropagation() {} })
+  assert.equal(listeners.size, 4)
+  f.dispose()
+  assert.equal(listeners.size, 0)
 })

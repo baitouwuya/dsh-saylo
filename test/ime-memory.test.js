@@ -261,3 +261,31 @@ test('HTTP control route handles replacements, snippets and repolish actions', a
   assert.equal(p1.code, 200)
   assert.equal(p1.data.text, 'en:测试文本')
 })
+
+test('CJK recall ignores isolated and repeated single-character overlaps but keeps stronger matches', () => {
+  const mem = createImeMemory({ persist: false })
+  for (let i = 0; i < 6; i++) mem.addTerm(`Anchor${i}`)
+  mem.syncExternalTerms([
+    { term: '电梯', weight: 200 }, { term: '电电', weight: 200 }, { term: '看台', weight: 200 },
+    { term: '充保' }, { term: '充电宝' }, { term: '长裤', reading: 'chang ku' }, { term: '仓库', reading: 'cang ku' },
+  ])
+  const { personalTerms } = mem.contextFor({}, { utterance: '看看充电保和长裤' })
+  assert.deepEqual(personalTerms.filter(x => !x.startsWith('Anchor')).sort(), ['充保', '充电宝', '长裤', '仓库'].sort())
+})
+
+test('indexed candidates follow record, local overrides, external changes, removal and clearing', () => {
+  const mem = createImeMemory({ persist: false })
+  const terms = utterance => mem.contextFor({}, { utterance }).personalTerms
+  mem.record({ text: 'OpenLess' })
+  assert.ok(terms('OpenLease').includes('OpenLess'))
+  mem.syncExternalTerms([{ term: 'openless' }, { term: '仓库', reading: 'cang ku' }, { term: '长裤', reading: 'chang ku' }])
+  mem.addTerm('仓库')
+  assert.equal(terms('长裤').filter(t => t === '仓库').length, 1)
+  assert.deepEqual(terms('OpenLease').filter(t => t.toLowerCase() === 'openless'), ['OpenLess'])
+  mem.removeTerm('OpenLess')
+  assert.ok(terms('OpenLease').includes('openless'))
+  mem.clearMemory()
+  assert.ok(terms('长裤').includes('仓库'))
+  mem.syncExternalTerms([])
+  assert.deepEqual(terms('长裤 OpenLease'), [])
+})

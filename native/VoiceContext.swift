@@ -7,7 +7,16 @@ import Vision
 // it never waits on another process's AX server or a Vision request.
 @MainActor final class VoiceContext {
     private var task: Task<Void, Never>?
-    private(set) var value = WindowContext()
+    private var snapshot = WindowContext()
+    var probedSelection: VoiceSelection?
+    var value: WindowContext {
+        var context = snapshot
+        // A later AX/OCR snapshot must not turn a known prefix into a complete selection.
+        if let probedSelection, !context.isSecureField, probedSelection.truncated || context.selection.isEmpty {
+            context.selection = probedSelection
+        }
+        return context
+    }
 
     init(screenContext: Bool, update: @escaping @MainActor () -> Void) {
         task = Task.detached(priority: .userInitiated) { [weak self] in
@@ -37,11 +46,26 @@ import Vision
 
     private func store(_ context: WindowContext, update: (@MainActor () -> Void)? = nil) {
         guard !Task.isCancelled else { return }
-        value = context
+        snapshot = context
         update?()
     }
 
     deinit { task?.cancel() }
+}
+
+struct VoiceSelection {
+    private static let maxSelectionChars = 4_000
+    let text: String
+    let truncated: Bool
+
+    init(_ rawSelection: String) {
+        // Comparing indices avoids walking the remainder of a very large selection.
+        let prefix = rawSelection.prefix(Self.maxSelectionChars)
+        truncated = prefix.endIndex != rawSelection.endIndex
+        text = String(prefix)
+    }
+
+    var isEmpty: Bool { !truncated && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 }
 
 struct WindowContext {
@@ -51,14 +75,16 @@ struct WindowContext {
     var isDshFrontmost = false
     var focusedRole = "", focusedSubrole = ""
     var isSecureField = false, isEditableText = false
-    var selectedText = "", surroundingText = "", screenLines: [String] = []
+    var selection = VoiceSelection("")
+    var surroundingText = "", screenLines: [String] = []
 
     var message: [String: Any] {
         var result: [String: Any] = ["appName": appName, "bundleId": bundleId, "pid": pid,
             "windowTitle": windowTitle, "isDshFrontmost": isDshFrontmost,
             "focusedRole": focusedRole, "focusedSubrole": focusedSubrole,
             "isSecureField": isSecureField, "isEditableText": isEditableText,
-            "selectedText": selectedText, "surroundingText": surroundingText, "screenLines": screenLines]
+            "selectedText": selection.text, "selectionTruncated": selection.truncated,
+            "surroundingText": surroundingText, "screenLines": screenLines]
         result["windowId"] = windowId
         return result
     }
@@ -130,17 +156,17 @@ struct WindowContext {
             isEditableText = isWritable
         }
         if let selected = attribute(focus, kAXSelectedTextAttribute) as? String, !selected.isEmpty {
-            selectedText = String(selected.prefix(1500))
+            selection = VoiceSelection(selected)
         }
         // Fallback 1: parameterized AXStringForRange when AXSelectedText is empty (common in WebKit/Electron).
-        if selectedText.isEmpty, let range, CFGetTypeID(range) == AXValueGetTypeID() {
+        if selection.text.isEmpty, let range, CFGetTypeID(range) == AXValueGetTypeID() {
             var cfRange = CFRange(location: 0, length: 0)
             if AXValueGetValue(range as! AXValue, .cfRange, &cfRange), cfRange.length > 0 {
                 var paramRef: CFTypeRef?
                 if AXUIElementCopyParameterizedAttributeValue(
                     focus, kAXStringForRangeParameterizedAttribute as CFString, range, &paramRef
                 ) == .success, let str = paramRef as? String, !str.isEmpty {
-                    selectedText = String(str.prefix(1500))
+                    selection = VoiceSelection(str)
                 }
             }
         }
@@ -150,9 +176,9 @@ struct WindowContext {
                 AXValueGetValue(range as! AXValue, .cfRange, &cursor)
             }
             // Fallback 2: slice AXValue using the selected CFRange if still empty.
-            if selectedText.isEmpty, cursor.length > 0, cursor.location >= 0,
-               cursor.location + cursor.length <= text.length {
-                selectedText = String(text.substring(with: NSRange(location: cursor.location, length: min(cursor.length, 1500))))
+            if selection.text.isEmpty, cursor.length > 0, cursor.location >= 0,
+               cursor.length <= text.length - cursor.location {
+                selection = VoiceSelection(text.substring(with: NSRange(location: cursor.location, length: cursor.length)))
             }
             let start = max(0, min(cursor.location - 200, text.length - 400))
             surroundingText = text.substring(with: NSRange(location: start, length: min(400, text.length)))

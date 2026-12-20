@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Darwin
 import IOKit.hidsystem
 
 @main @MainActor final class VoiceMain: NSObject, NSApplicationDelegate {
@@ -41,6 +42,7 @@ import IOKit.hidsystem
             "F1": 122, "F2": 120, "F3": 99, "F4": 118, "F5": 96, "F6": 97, "F7": 98, "F8": 100, "F9": 101,
             "F10": 109, "F11": 103, "F12": 111, "F13": 105, "F14": 107, "F15": 113, "F16": 106, "F17": 64,
             "F18": 79, "F19": 80, "F20": 90,
+            "PrintScreen": 105, "ScrollLock": 107, "Pause": 113, // F13, F14, F15
             "Insert": 114, "Home": 115, "PageUp": 116, "Delete": 117, "End": 119, "PageDown": 121,
             "MetaRight": 54, "MetaLeft": 55, "ShiftLeft": 56, "AltLeft": 58, "ControlLeft": 59,
             "ShiftRight": 60, "AltRight": 61, "ControlRight": 62,
@@ -98,9 +100,6 @@ import IOKit.hidsystem
     private var directivePhase: DirectivePhase = .none
     private var directiveTimer: Timer?
     private var directiveText = ""
-    private var directiveSelectionRewrite = false
-    private var directiveReadOnlySelection = false
-    private var probedSelectedText = ""
     private var lastAutoFinishAt: TimeInterval = 0
     private var pressedAt: TimeInterval = 0
     private var screenContext = true
@@ -127,18 +126,24 @@ import IOKit.hidsystem
     }
     private var state = "idle", transcript = "", problem = "", livePartial = ""
     private var dictationFlow = false
-    private var dictationHasSelection = false
     private var approval: VoiceApproval?
     private var voiceApproval = true
     private var feedback: String?
     private var feedbackTimer: Timer?
     private var hideTimer: Timer?
     private var wasActive = false
+    private var activeCardCaptureId: String?
+    private var dismissedCardCaptureId: String?
     private lazy var panel = VoicePanel(press: { [weak self] in self?.begin("button") },
         release: { [weak self] in self?.release("button") }, cancel: { [weak self] in self?.stop() },
-        focus: { [weak self] in self?.send(["type": "focus_session"]) })
+        focus: { [weak self] in self?.send(["type": "focus_session"]) },
+        resultDismissed: { [weak self] in
+            guard let self, let activeCardCaptureId else { return }
+            dismissedCardCaptureId = activeCardCaptureId
+        })
 
     static func main() {
+        signal(SIGPIPE, SIG_IGN) // A closed host pipe must still run applicationWillTerminate.
         let app = NSApplication.shared, delegate = VoiceMain()
         app.setActivationPolicy(.accessory)
         app.delegate = delegate
@@ -160,7 +165,8 @@ import IOKit.hidsystem
         capture.onLevel = { [weak self] value in self?.panel.meter(value) }
         capture.onChunk = { [weak self] chunk in
             guard let self, self.source != nil, self.approval == nil else { return }
-            var event: [String: Any] = ["type": "ptt_chunk", "pcmBase64": chunk.base64EncodedString(), "sampleRate": 16000]
+            var event: [String: Any] = ["type": "ptt_chunk", "holdId": self.capture.holdID.uuidString,
+                                        "pcmBase64": chunk.base64EncodedString(), "sampleRate": 16000]
             if let ctx = self.context?.value.message { event["context"] = ctx }
             self.send(event)
         }
@@ -186,11 +192,20 @@ import IOKit.hidsystem
         capture.shutdown()
     }
 
+    // All senders are MainActor-isolated; never yield between parts of a frame.
     private func send(_ message: [String: Any]) {
         do {
             var bytes = try JSONSerialization.data(withJSONObject: message)
             bytes.append(10)
-            try FileHandle.standardOutput.write(contentsOf: bytes)
+            bytes.withUnsafeBytes { raw in
+                var offset = 0
+                while offset < raw.count {
+                    let written = Darwin.write(STDOUT_FILENO, raw.baseAddress! + offset, raw.count - offset)
+                    if written < 0 && errno == EINTR { continue }
+                    guard written > 0 else { return NSApp.terminate(nil) }
+                    offset += written
+                }
+            }
         } catch { NSApp.terminate(nil) }
     }
 
@@ -269,24 +284,7 @@ import IOKit.hidsystem
             directiveText = text
             directivePhase = text.isEmpty ? .none : .active
             render()
-        case "island_result":
-            let title = (msg["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let text = (msg["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let streaming = msg["streaming"] as? Bool ?? false
-            guard !text.isEmpty else { return }
-            hideTimer?.invalidate()
-            hideTimer = nil
-            wasActive = false
-            if !streaming {
-                state = "idle"
-                dictationFlow = false
-                directivePhase = .none
-                directiveText = ""
-                directiveSelectionRewrite = false
-                directiveReadOnlySelection = false
-                sound.play(.done)
-            }
-            panel.showResultCard(title: title.isEmpty ? "声落处理结果" : title, text: text, streaming: streaming)
+        case "island_result": receiveIslandResult(msg)
         case "paste_text":
             guard let id = msg["id"] as? String, let text = msg["text"] as? String, !text.isEmpty else {
                 return send(["type": "error", "code": "protocol_error", "message": "Invalid paste command"])
@@ -346,9 +344,6 @@ import IOKit.hidsystem
                 livePartial = ""
                 directivePhase = .none
                 directiveText = ""
-                directiveSelectionRewrite = false
-                directiveReadOnlySelection = false
-                probedSelectedText = ""
             }
             // Do not let an idle status immediately collapse an open Dynamic Island Result Card.
             if panel.isShowingResultCard && source == nil && state == "idle" && problem.isEmpty { return }
@@ -379,6 +374,44 @@ import IOKit.hidsystem
         }
     }
 
+    private func receiveIslandResult(_ msg: [String: Any]) {
+        guard source == nil, NSScreen.main != nil else { return }
+        let captureId = msg["captureId"] as? String
+        let status = msg["status"] as? String ?? (msg["streaming"] as? Bool == true ? "streaming" : "final")
+        let streaming = status == "streaming"
+        let dismissed = captureId != nil && captureId == dismissedCardCaptureId
+        // A dismissed stream still needs its terminal state, but never another frame.
+        if dismissed && (streaming || captureId != activeCardCaptureId) { return }
+        if !streaming, let activeCardCaptureId, let captureId,
+           activeCardCaptureId != captureId, panel.isShowingResultCard { return }
+        let text = (msg["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if streaming && text.isEmpty { return }
+        hideTimer?.invalidate()
+        hideTimer = nil
+        wasActive = false
+        if !streaming {
+            state = "idle"
+            dictationFlow = false
+            directivePhase = .none
+            directiveText = ""
+            if dismissed || status == "cancelled" || status == "error" || text.isEmpty {
+                panel.dismissResultCard()
+                if let captureId { dismissedCardCaptureId = captureId }
+                activeCardCaptureId = nil
+                if status == "error" && !dismissed {
+                    state = "error"
+                    problem = text.isEmpty ? "划词处理失败 · Processing failed" : text
+                    dictationFlow = true
+                }
+                return render(immediateHide: true)
+            }
+            sound.play(.done)
+        }
+        let title = (msg["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        activeCardCaptureId = captureId
+        panel.showResultCard(title: title.isEmpty ? "声落处理结果" : title, text: text, streaming: streaming)
+    }
+
     private func isActive(_ s: String) -> Bool {
         ["preparing", "listening", "dictating", "transcribing", "polishing", "executing", "steering"].contains(s)
     }
@@ -402,11 +435,11 @@ import IOKit.hidsystem
         }
         let hint = activeHint
         let live = context?.value
+        let dictationHasSelection = live?.selection.isEmpty == false
         let dictating = source != nil && approval == nil && context != nil && (intent == "dictation" || (intent == "auto" && live?.isDshFrontmost == false &&
-            (live?.isEditableText == true || live?.selectedText.isEmpty == false)))
+            (live?.isEditableText == true || dictationHasSelection)))
         if source != nil {
             dictationFlow = dictating
-            dictationHasSelection = !(live?.selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         } else if approval != nil || ["executing", "steering", "listening"].contains(state) {
             dictationFlow = false
         } else if ["polishing", "pasted", "copied"].contains(state) {
@@ -426,8 +459,8 @@ import IOKit.hidsystem
         case "preparing":
             barContent = (dictationHasSelection ? "选中改写 · 启动中…" : "启动中…", true)
         case "directive":
-            barContent = (directiveSelectionRewrite
-                ? (directiveReadOnlySelection ? "✦ 划词处理 · 说出要求，松开显示结果…" : "✦ 选中改写 · 说出要求，松开立即改写…")
+            barContent = (dictationHasSelection
+                ? (live?.isEditableText != true ? "✦ 划词处理 · 说出要求，松开显示结果…" : "✦ 选中改写 · 说出要求，松开立即改写…")
                 : "✦ 风格指令 · 说出要求，松开开始正文…", false)
         case "dictating":
             barContent = !livePartial.isEmpty ? (livePartial, false)
@@ -524,16 +557,12 @@ import IOKit.hidsystem
         readyCueTimer = nil
         directiveTimer?.invalidate()
         directiveTimer = nil
-        directivePhase = .none
+        directivePhase = latched && holdDirective && from == hotkey && approval == nil ? .pending : .none
         directiveText = ""
-        directiveSelectionRewrite = false
-        directiveReadOnlySelection = false
-        probedSelectedText = ""
-        capture.suppressChunks = false
         historyPanel.dismiss()
         panel.dismissResultCard()
+        activeCardCaptureId = nil
         livePartial = ""
-        dictationHasSelection = false
         intent = from == secondary ? secondaryAction : inputMode == "smart" ? "auto" : inputMode
         dictationFlow = approval == nil && intent == "dictation"
         if approval == nil {
@@ -561,20 +590,26 @@ import IOKit.hidsystem
         var event = ["type": "ptt_start", "source": from, "intent": intent, "holdId": capture.holdID.uuidString]
         event["requestId"] = approval?.id
         send(event)
-        capture.begin(preRoll: approval == nil)
+        capture.begin(preRoll: approval == nil, deferChunks: directivePhase == .pending || approval != nil)
         if source != nil { refreshWarmth() }
     }
 
-    private func release(_ from: String, selectionDirect: Bool = false) {
-        guard source == from, !releasing else { return }
+    private func release(_ from: String) {
+        guard source == from, !releasing, directivePhase != .pending else { return }
+        directiveTimer?.invalidate()
+        directiveTimer = nil
+        // A forced stop (e.g. the recording limit) cannot submit a directive as body PCM.
+        let selectionDirect = directivePhase == .recording && context?.value.selection.isEmpty == false
+        if directivePhase == .recording {
+            directivePhase = .none
+            if !selectionDirect { return finishDirective() }
+        }
+        let holdId = capture.holdID.uuidString
         let wasToggle = toggleLatched && !selectionDirect
         releasing = true
         toggleLatched = false
         readyCueTimer?.invalidate()
         readyCueTimer = nil
-        directiveTimer?.invalidate()
-        directiveTimer = nil
-        capture.suppressChunks = false
         startCooldown()
         // Switch immediately to transcribing UI so the user gets 0ms confirmation that F5 stopped capture.
         render()
@@ -584,21 +619,12 @@ import IOKit.hidsystem
             guard let self else { return }
             releasing = false
             source = nil
-            var snapshot = context?.value.message
-            if selectionDirect, !probedSelectedText.isEmpty {
-                var snap = snapshot ?? [:]
-                let existing = (snap["selectedText"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if existing.isEmpty {
-                    snap["selectedText"] = probedSelectedText
-                }
-                snapshot = snap
-            }
-            probedSelectedText = ""
+            let snapshot = context?.value.message
             context = nil
             let silentDirect = selectionDirect && cancelEmptyDirective && (result == nil || !Self.hasSpeechEnergy(result!.full))
             if let result, !silentDirect {
                 state = "transcribing"
-                var event: [String: Any] = ["type": "ptt_audio", "pcmBase64": result.full.base64EncodedString(),
+                var event: [String: Any] = ["type": "ptt_audio", "holdId": holdId, "pcmBase64": result.full.base64EncodedString(),
                                             "durationMs": result.full.count / 32, "sampleRate": 16000]
                 if !result.tail.isEmpty { event["tailPcmBase64"] = result.tail.base64EncodedString() }
                 if selectionDirect { event["selectionDirect"] = true }
@@ -609,10 +635,9 @@ import IOKit.hidsystem
                 livePartial = ""
                 directivePhase = .none
                 directiveText = ""
-                directiveSelectionRewrite = false
                 dictationFlow = false
                 state = "idle"
-                send(["type": "ptt_cancel", "reason": silentDirect ? "empty_directive" : "too_short"])
+                send(["type": "ptt_cancel", "holdId": holdId, "reason": silentDirect ? "empty_directive" : "too_short"])
             }
             refreshWarmth()
             render(immediateHide: result == nil || silentDirect)
@@ -630,18 +655,15 @@ import IOKit.hidsystem
         directiveTimer = nil
         directivePhase = .none
         directiveText = ""
-        directiveSelectionRewrite = false
-        probedSelectedText = ""
-        capture.suppressChunks = false
         livePartial = ""
         dictationFlow = false
-        dictationHasSelection = false
+        let holdId = capture.holdID.uuidString
         capture.cancel()
         context = nil
         source = nil
         state = "idle"
         startCooldown()
-        if notify { send(["type": "ptt_cancel", "reason": reason]) }
+        if notify { send(["type": "ptt_cancel", "holdId": holdId, "reason": reason]) }
         render(immediateHide: true)
     }
 
@@ -668,10 +690,8 @@ import IOKit.hidsystem
             directiveTimer = nil
             directivePhase = .none
             directiveText = ""
-            capture.suppressChunks = false
             livePartial = ""
             dictationFlow = false
-            dictationHasSelection = false
             state = "idle"
             render(immediateHide: true)
         }
@@ -788,39 +808,26 @@ import IOKit.hidsystem
         pressedAt = ProcessInfo.processInfo.systemUptime
         let latched = modeFor(key) == "toggle"
         begin(key, latched: latched)
-        if source == key && latched && holdDirective && key == hotkey && approval == nil {
-            directivePhase = .pending
-            directiveTimer?.invalidate()
-            directiveTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self, self.source == key, !self.releasing, self.directivePhase == .pending else { return }
-                    let liveCtx = self.context?.value
-                    let axSel = (liveCtx?.selectedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    let editable = liveCtx?.isEditableText == true
-                    self.probedSelectedText = ""
-                    self.directiveSelectionRewrite = !axSel.isEmpty
-                    self.directiveReadOnlySelection = !axSel.isEmpty && !editable
-                    self.directivePhase = .recording
-                    self.capture.suppressChunks = true
-                    self.sound.play(.directive)
-                    self.send(["type": "ptt_directive_start"])
-                    self.render()
-                    // Universal fallback for Electron/Chromium/WeChat/Zed editors that hide AXSelectedText:
-                    // non-destructively probe selection via Cmd+C while user holds F5 (skips password fields).
-                    if axSel.isEmpty && liveCtx?.isSecureField != true {
-                        let holdId = self.capture.holdID
-                        self.paste.probeSelection { [weak self] selected in
-                            guard let self, self.source == key, self.capture.holdID == holdId,
-                                  self.directivePhase == .recording, let selected, !selected.isEmpty else { return }
-                            self.probedSelectedText = selected
-                            self.directiveSelectionRewrite = true
-                            self.directiveReadOnlySelection = self.context?.value.isEditableText != true
-                            self.dictationHasSelection = true
-                            self.render()
-                        }
-                    }
-                }
-            }
+        guard source == key, directivePhase == .pending else { return }
+        directiveTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.startDirective(key) }
+        }
+    }
+
+    private func startDirective(_ key: String) {
+        guard source == key, !releasing, directivePhase == .pending else { return }
+        directivePhase = .recording
+        sound.play(.directive)
+        send(["type": "ptt_directive_start"])
+        render()
+        // Some editors hide AXSelectedText. Bind the probe to this hold and its app.
+        guard let live = context?.value, live.selection.isEmpty, !live.isSecureField else { return }
+        let holdId = capture.holdID
+        paste.probeSelection(targetPid: live.pid) { [weak self] selected in
+            guard let self, self.capture.holdID == holdId, self.directivePhase == .recording,
+                  let selected, let context = self.context, !context.value.isSecureField else { return }
+            context.probedSelection = selected
+            self.render()
         }
     }
 
@@ -848,40 +855,33 @@ import IOKit.hidsystem
         return maxRms >= 0.008
     }
 
+    private func finishDirective() {
+        let dirPcm = capture.splitDirective()
+        if cancelEmptyDirective && !Self.hasSpeechEnergy(dirPcm) {
+            sound.play(.cancel)
+            cancel("empty_directive")
+            return
+        }
+        toggleLatched = true
+        livePartial = ""
+        if dirPcm.count >= 6_400 {
+            directivePhase = .transcribing
+            send(["type": "ptt_directive_audio", "pcmBase64": dirPcm.base64EncodedString(), "sampleRate": 16000])
+        }
+        sound.play(.ready)
+        render()
+    }
+
     private func handleTriggerUp(_ key: String) {
         guard source == key else { return }
         if directivePhase == .pending {
             directiveTimer?.invalidate()
             directiveTimer = nil
             directivePhase = .none
-        } else if directivePhase == .recording {
-            directiveTimer?.invalidate()
-            directiveTimer = nil
-            if directiveSelectionRewrite {
-                directivePhase = .none
-                directiveSelectionRewrite = false
-                release(key, selectionDirect: true)
-                return
-            }
-            let dirPcm = capture.splitDirective()
-            capture.suppressChunks = false
-            if cancelEmptyDirective && !Self.hasSpeechEnergy(dirPcm) {
-                sound.play(.cancel)
-                cancel("empty_directive")
-                return
-            }
-            toggleLatched = true
-            livePartial = ""
-            if dirPcm.count >= 6_400 {
-                directivePhase = .transcribing
-                send(["type": "ptt_directive_audio", "pcmBase64": dirPcm.base64EncodedString(), "sampleRate": 16000])
-            } else {
-                directivePhase = .none
-            }
-            sound.play(.ready)
-            render()
+            capture.confirmDictation()
             return
         }
+        if directivePhase == .recording { return release(key) }
         switch modeFor(key) {
         case "toggle":
             // Stay recording hands-free until the user presses the hotkey again (or Esc to cancel).

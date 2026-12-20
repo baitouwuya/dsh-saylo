@@ -12,6 +12,13 @@ const targetPlatform = target
   : process.platform
 const output = audioCoreBinary(targetPlatform)
 if (!output) throw new Error(`Unsupported audio core platform: ${targetPlatform}`)
+const expectedArch = { darwin: 'arm64', linux: 'x64', win32: 'x64' }
+const targetArch = target
+  ? (target.startsWith('aarch64') ? 'arm64' : target.startsWith('x86_64') ? 'x64' : undefined)
+  : process.arch
+if (targetArch && expectedArch[targetPlatform] && targetArch !== expectedArch[targetPlatform] && !args.includes('--allow-arch-mismatch')) {
+  throw new Error(`Refusing to overwrite ${output} (${expectedArch[targetPlatform]}) with ${targetArch} build (pass --allow-arch-mismatch to override)`)
+}
 const cwd = join(import.meta.dirname, '..', 'native', 'voice-audio-core')
 const binary = targetPlatform === 'win32' ? 'dsh-voice-audio.exe' : 'dsh-voice-audio'
 const env = { ...process.env }

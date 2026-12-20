@@ -10,46 +10,59 @@ final class VoicePCM: @unchecked Sendable {
     private var recording: Data?
     private var prefixBytes = 0
     private var sentCursor = 0
-    private var rms: CGFloat = 0
+    private var chunksDeferred = false
+    private var rms: CGFloat?
     static let historyBytes = 12_800
+    private static let maxBytes = 3_840_000
 
-    func append(_ bytes: Data, level: CGFloat) {
-        lock.withLock {
-            rms = level
-            let n = min(bytes.count, Self.historyBytes)
-            let end = bytes.endIndex, start = end - n, first = min(n, Self.historyBytes - head)
-            history.withUnsafeMutableBytes { dest in
-                guard let ptr = dest.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                bytes.copyBytes(to: ptr + head, from: start..<(start + first))
-                bytes.copyBytes(to: ptr, from: (start + first)..<end)
-            }
-            head = (head + n) % Self.historyBytes
-            used = min(Self.historyBytes, used + n)
-            if recording != nil {
-                let space = 3_840_000 - recording!.count
-                recording!.append(bytes.prefix(space))
+    // The tap lends its output only for this call. Report the first live buffer
+    // under the same lock rather than taking a second readiness lock on every tap.
+    @discardableResult func append<Bytes: ContiguousBytes>(_ bytes: Bytes, level: CGFloat) -> Bool {
+        bytes.withUnsafeBytes { raw in
+            guard !raw.isEmpty, let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+            let n = min(raw.count, Self.historyBytes)
+            let start = base + (raw.count - n)
+            return lock.withLock {
+                let firstBuffer = rms == nil
+                rms = level
+                let first = min(n, Self.historyBytes - head)
+                history.withUnsafeMutableBufferPointer { dest in
+                    (dest.baseAddress! + head).update(from: start, count: first)
+                    dest.baseAddress!.update(from: start + first, count: n - first)
+                }
+                head = (head + n) % Self.historyBytes
+                used = min(Self.historyBytes, used + n)
+                if let count = recording?.count {
+                    recording?.append(base, count: min(raw.count, Self.maxBytes - count))
+                }
+                return firstBuffer
             }
         }
     }
-    func begin(preRoll: Bool = true) {
+    func begin(preRoll: Bool = true, deferChunks: Bool = false) {
+        var buffer = Data(capacity: Self.maxBytes)
         lock.withLock {
+            chunksDeferred = deferChunks
             sentCursor = 0
-            if !preRoll { prefixBytes = 0; recording = Data(); return }
-            let start = (head - used + Self.historyBytes) % Self.historyBytes
-            let first = min(used, Self.historyBytes - start)
-            var prefix = Data(history[start..<(start + first)])
-            prefix.append(contentsOf: history.prefix(used - first))
-            prefixBytes = used
-            recording = prefix
+            if preRoll {
+                let start = (head - used + Self.historyBytes) % Self.historyBytes
+                let first = min(used, Self.historyBytes - start)
+                buffer.append(contentsOf: history[start..<(start + first)])
+                buffer.append(contentsOf: history.prefix(used - first))
+            }
+            prefixBytes = buffer.count
+            recording = buffer
         }
     }
-    func drainChunk(minBytes: Int = 12_800) -> Data? {
+    func drainChunk(confirmDictation: Bool = false) -> Data? {
         lock.withLock {
-            guard let recording else { return nil }
+            // Until key-up, even a full warm pre-roll may belong to a directive.
+            if confirmDictation { chunksDeferred = false }
+            guard !chunksDeferred, let recording else { return nil }
             let avail = (recording.count - sentCursor) & ~1
-            guard avail >= minBytes else { return nil }
+            guard avail >= (confirmDictation ? 2 : 12_800) else { return nil }
             let end = sentCursor + avail
-            let chunk = Data(recording[sentCursor..<end])
+            let chunk = recording.subdata(in: sentCursor..<end)
             sentCursor = end
             return chunk
         }
@@ -58,21 +71,23 @@ final class VoicePCM: @unchecked Sendable {
         lock.withLock { held >= 0.220 && (recording?.count ?? 0) - prefixBytes >= 7_000 }
     }
     func finishWithTail() -> (full: Data, tail: Data) {
-        lock.withLock {
+        let (full, cursor) = lock.withLock {
             defer { recording = nil; prefixBytes = 0; sentCursor = 0 }
-            let full = recording ?? Data()
-            let tail = sentCursor < full.count ? Data(full[sentCursor..<full.count]) : Data()
-            return (full, tail)
+            return (recording ?? Data(), sentCursor)
         }
+        return (full, cursor == 0 ? full : full.subdata(in: cursor..<full.count))
     }
     func finish() -> Data {
         finishWithTail().full
     }
     // Extract recorded directive audio and immediately start fresh body recording without closing the mic.
     func splitDirective() -> Data {
-        lock.withLock {
+        let body = Data(capacity: Self.maxBytes)
+        return lock.withLock {
             let full = recording ?? Data()
-            recording = Data()
+            recording = body
+            head = 0; used = 0
+            chunksDeferred = false
             prefixBytes = 0
             sentCursor = 0
             return full
@@ -84,22 +99,10 @@ final class VoicePCM: @unchecked Sendable {
             head = 0; used = 0
         }
     }
-    var level: CGFloat { lock.withLock { rms } }
+    var level: CGFloat { lock.withLock { rms ?? 0 } }
 }
 
-private final class ReadyLatch: @unchecked Sendable {
-    private let lock = NSLock()
-    private var fired = false
-    func trip() -> Bool {
-        lock.withLock {
-            if fired { return false }
-            fired = true
-            return true
-        }
-    }
-}
-
-final class SoftAGC: @unchecked Sendable {
+private final class SoftAGC {
     private var gain: Double = 2.4
     func process(_ ptr: UnsafeMutablePointer<Int16>, count: Int) -> CGFloat {
         guard count > 0 else { return 0 }
@@ -128,6 +131,76 @@ final class SoftAGC: @unchecked Sendable {
     }
 }
 
+// One converter and its scratch buffers belong to one input tap. Only copied
+// Int16 samples leave the tap, never a reference to either reusable buffer.
+final class VoiceTapConverter: @unchecked Sendable {
+    private let converter: AVAudioConverter
+    private let input: AVAudioPCMBuffer
+    private let output: AVAudioPCMBuffer
+    private let bytesPerFrame: Int
+    private let agc: SoftAGC?
+
+    init?(format: AVAudioFormat, useAec: Bool) {
+        let capacity: AVAudioFrameCount = 4_096
+        guard format.channelCount > 0, format.sampleRate > 0,
+              let mono = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true),
+              let converter = AVAudioConverter(from: format, to: mono),
+              let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity),
+              let output = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: capacity) else { return nil }
+        // VoiceProcessingIO exposes the AEC-processed voice signal on channel zero.
+        if format.channelCount > 1 { converter.channelMap = [0] }
+        self.converter = converter
+        self.input = input
+        self.output = output
+        bytesPerFrame = Int(format.streamDescription.pointee.mBytesPerFrame)
+        agc = useAec ? nil : SoftAGC()
+    }
+
+    func convert(_ block: AVReadOnlyAudioPCMBuffer, into sink: VoicePCM) throws -> Bool {
+        let frames = block.frameLength
+        guard frames > 0 else { return false }
+        guard block.format == input.format else { throw NSError(domain: "PCM format changed", code: 1) }
+        return try block.withUnsafeAudioBufferList { buffers in
+            let source = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buffers))
+            let dest = UnsafeMutableAudioBufferListPointer(input.mutableAudioBufferList)
+            var offset = 0, firstBuffer = false
+            // Tap sizes are advisory. Supplying more than requested can leave
+            // samples buffered until the next tap, across a directive split.
+            while true {
+                output.frameLength = 0
+                var error: NSError?
+                let result = converter.convert(to: output, error: &error) { [input, bytesPerFrame] requested, status in
+                    guard offset < frames else { status.pointee = .noDataNow; return nil }
+                    let count = min(frames - offset, Int(requested), Int(input.frameCapacity))
+                    input.frameLength = AVAudioFrameCount(count)
+                    for i in dest.indices {
+                        dest[i].mData!.copyMemory(from: source[i].mData! + offset * bytesPerFrame,
+                                                 byteCount: count * bytesPerFrame)
+                    }
+                    offset += count
+                    status.pointee = .haveData
+                    return input
+                }
+                guard result != .error, let ptr = output.int16ChannelData?[0] else {
+                    throw error ?? NSError(domain: "PCM conversion", code: 1)
+                }
+                let count = Int(output.frameLength)
+                guard count > 0 else { return firstBuffer }
+                let level = agc?.process(ptr, count: count) ?? rmsLevel(ptr, count: count)
+                let bytes = UnsafeRawBufferPointer(start: ptr, count: count * MemoryLayout<Int16>.stride)
+                if sink.append(bytes, level: level) { firstBuffer = true }
+                if result != .haveData { return firstBuffer }
+            }
+        }
+    }
+
+    private func rmsLevel(_ ptr: UnsafePointer<Int16>, count: Int) -> CGFloat {
+        var sum = 0.0
+        for i in 0..<count { let x = Double(ptr[i]) / 32768; sum += x * x }
+        return min(1, sqrt(sum / Double(count)) * 6)
+    }
+}
+
 @MainActor final class VoiceCapture {
     private static let audioQueue = DispatchQueue(label: "dsh.voice.audio", qos: .userInteractive)
     private var engine: AVAudioEngine?
@@ -143,7 +216,6 @@ final class SoftAGC: @unchecked Sendable {
     private var tail: Task<Void, Never>?
     private var keepWarm = false
     private var hardwareAec = true
-    var suppressChunks = false
     var onReady: () -> Void = {}
     var onLevel: (CGFloat) -> Void = { _ in }
     var onChunk: (Data) -> Void = { _ in }
@@ -175,18 +247,18 @@ final class SoftAGC: @unchecked Sendable {
         }
     }
 
-    func begin(preRoll: Bool = true) {
+    func begin(preRoll: Bool, deferChunks: Bool) {
         guard press == nil else { return }
         let id = holdID
         press = ProcessInfo.processInfo.systemUptime
-        samples.begin(preRoll: preRoll)
+        samples.begin(preRoll: preRoll, deferChunks: deferChunks)
         let clock = Timer(timeInterval: 1 / 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let press = self.press else { return }
                 if ProcessInfo.processInfo.systemUptime - press >= 120 { self.onLimit() }
                 else {
                     self.onLevel(self.samples.level)
-                    if self.tail == nil, !self.suppressChunks, let chunk = self.samples.drainChunk() {
+                    if self.tail == nil, let chunk = self.samples.drainChunk() {
                         self.onChunk(chunk)
                     }
                 }
@@ -214,7 +286,6 @@ final class SoftAGC: @unchecked Sendable {
         opening = true
         let epoch = engineEpoch
         let sink = samples
-        let latch = ReadyLatch()
         let useAec = hardwareAec
         // AVAudioEngine startup (especially VoiceProcessingIO when hardwareAec is on) can block CoreAudio;
         // run it off @MainActor so the floating capsule appears on the very first frame.
@@ -236,9 +307,7 @@ final class SoftAGC: @unchecked Sendable {
                 }
             }
             let format = input.outputFormat(forBus: 0)
-            guard format.channelCount > 0, format.sampleRate > 0,
-                  let mono = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
-                  let converter = AVAudioConverter(from: format, to: mono) else {
+            guard let converter = VoiceTapConverter(format: format, useAec: useAec) else {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.engineEpoch == epoch else { return }
                     self.opening = false
@@ -246,15 +315,10 @@ final class SoftAGC: @unchecked Sendable {
                 }
                 return
             }
-            // VoiceProcessingIO on Apple Silicon exposes a multi-channel bus (e.g. 9 ch) where
-            // channel 0 is the hardware AEC-processed voice signal; isolate channel 0 cleanly.
-            if format.channelCount > 1 { converter.channelMap = [0] }
-            let agc = useAec ? nil : SoftAGC()
             do {
                 try input.installAudioTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] block, _ in
                     do {
-                        try Self.convert(AVAudioPCMBuffer(copying: block), converter, sink, agc: agc)
-                        if latch.trip() {
+                        if try converter.convert(block, into: sink) {
                             DispatchQueue.main.async { [weak self] in
                                 guard let self, self.engineEpoch == epoch else { return }
                                 self.hasLiveAudio = true
@@ -305,31 +369,8 @@ final class SoftAGC: @unchecked Sendable {
         }
     }
 
-    nonisolated private static func convert(_ input: AVAudioPCMBuffer, _ converter: AVAudioConverter, _ sink: VoicePCM, agc: SoftAGC? = nil) throws {
-        let frames = ceil(Double(input.frameLength) * 16000 / input.format.sampleRate)
-        guard let out = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: AVAudioFrameCount(frames) + 32)
-        else { throw NSError(domain: "PCM allocation", code: 1) }
-        var supplied = false, error: NSError?
-        let result = converter.convert(to: out, error: &error) { _, status in
-            if supplied { status.pointee = .noDataNow; return nil }
-            supplied = true
-            status.pointee = .haveData
-            return input
-        }
-        guard result != .error, let ptr = out.int16ChannelData?[0] else {
-            throw error ?? NSError(domain: "PCM conversion", code: 1)
-        }
-        let count = Int(out.frameLength)
-        guard count > 0 else { return }
-        let level: CGFloat
-        if let agc {
-            level = agc.process(ptr, count: count)
-        } else {
-            var sum = 0.0
-            for i in 0..<count { let x = Double(ptr[i]) / 32768; sum += x * x }
-            level = min(1, sqrt(sum / Double(count)) * 6)
-        }
-        sink.append(Data(bytes: ptr, count: count * 2), level: level)
+    func confirmDictation() {
+        if let chunk = samples.drainChunk(confirmDictation: true) { onChunk(chunk) }
     }
 
     func splitDirective() -> Data {

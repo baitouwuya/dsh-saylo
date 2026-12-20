@@ -2,6 +2,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QObject>
@@ -11,10 +12,12 @@
 #include <QTimer>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <functional>
 #include <linux/input.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -180,8 +183,9 @@ inline ParsedHotkey parseHotkeySpec(const QString &name) {
 
 class GlobalInputMonitor : public QObject {
 public:
-    std::function<void(int, ModState)> onKeyDown;
-    std::function<void(int)> onKeyUp;
+    std::function<void(int, int, ModState, qint64)> onKeyDown;
+    std::function<void(int, int, qint64)> onKeyUp;
+    std::function<void(int)> onDeviceRemoved;
     std::function<void(QString)> onControlCommand;
 
     explicit GlobalInputMonitor(QObject *parent = nullptr) : QObject(parent) {
@@ -194,9 +198,7 @@ public:
 
     ~GlobalInputMonitor() override {
         closeDevices();
-        if (!socketPath_.isEmpty()) {
-            QLocalServer::removeServer(socketPath_);
-        }
+        if (server_.isListening()) updateControlPath(false);
     }
 
     bool hasKeyboardAccess() const { return !devices_.empty(); }
@@ -228,40 +230,36 @@ private:
         return isBitSet(keyBits, KEY_F5) || isBitSet(keyBits, KEY_ENTER) || isBitSet(keyBits, KEY_SPACE);
     }
 
+    static void closeDevice(const Device &dev) {
+        dev.notifier->setEnabled(false);
+        dev.notifier->deleteLater();
+        ::close(dev.fd);
+    }
+
     void closeDevices() {
-        for (auto &dev : devices_) {
-            if (dev.notifier) {
-                dev.notifier->setEnabled(false);
-                dev.notifier->deleteLater();
-            }
-            if (dev.fd >= 0) ::close(dev.fd);
-        }
+        for (const auto &dev : devices_) closeDevice(dev);
         devices_.clear();
     }
 
-    void resetModifiers() {
+    std::vector<Device>::iterator removeDevice(std::vector<Device>::iterator it) {
+        const int fd = it->fd;
+        closeDevice(*it);
+        it = devices_.erase(it);
         leftCtrl_ = rightCtrl_ = false;
         leftAlt_ = rightAlt_ = false;
         leftShift_ = rightShift_ = false;
         leftSuper_ = rightSuper_ = false;
+        if (onDeviceRemoved) onDeviceRemoved(fd);
+        return it;
     }
 
     void removeDeviceByFd(int fd) {
-        bool removed = false;
-        for (auto it = devices_.begin(); it != devices_.end();) {
+        for (auto it = devices_.begin(); it != devices_.end(); ++it) {
             if (it->fd == fd) {
-                if (it->notifier) {
-                    it->notifier->setEnabled(false);
-                    it->notifier->deleteLater();
-                }
-                if (it->fd >= 0) ::close(it->fd);
-                it = devices_.erase(it);
-                removed = true;
-            } else {
-                ++it;
+                removeDevice(it);
+                return;
             }
         }
-        if (removed) resetModifiers();
     }
 
     static bool isDeviceAlive(const Device &dev) {
@@ -280,21 +278,10 @@ private:
     }
 
     void pruneDeadDevices() {
-        bool pruned = false;
         for (auto it = devices_.begin(); it != devices_.end();) {
-            if (!isDeviceAlive(*it)) {
-                if (it->notifier) {
-                    it->notifier->setEnabled(false);
-                    it->notifier->deleteLater();
-                }
-                if (it->fd >= 0) ::close(it->fd);
-                it = devices_.erase(it);
-                pruned = true;
-            } else {
-                ++it;
-            }
+            if (!isDeviceAlive(*it)) it = removeDevice(it);
+            else ++it;
         }
-        if (pruned) resetModifiers();
     }
 
     void scanKeyboards() {
@@ -384,23 +371,54 @@ private:
             if (n != static_cast<ssize_t>(sizeof(ev))) break;
             if (ev.type != EV_KEY) continue;
             const int code = static_cast<int>(ev.code);
+            // Context lookup can block the Qt thread longer than a hybrid tap.
+            const qint64 atMs = static_cast<qint64>(ev.input_event_sec) * 1000 + ev.input_event_usec / 1000;
             if (ev.value == 1) {
                 syncModifiersFromHardware();
                 updateModifier(code, true);
-                if (onKeyDown) onKeyDown(code, currentMods());
+                if (onKeyDown) onKeyDown(fd, code, currentMods(), atMs);
             } else if (ev.value == 0) {
                 updateModifier(code, false);
-                if (onKeyUp) onKeyUp(code);
+                if (onKeyUp) onKeyUp(fd, code, atMs);
             }
         }
+    }
+
+    // Serialize publication and compare/unlink across overlapping helper processes.
+    // QLocalServer owns only the private name, never the shared path it would
+    // otherwise unlink unconditionally in close()/destruction.
+    bool updateControlPath(bool publish) {
+        const auto directory = QFile::encodeName(QFileInfo(socketPath_).absolutePath());
+        const int dir = ::open(directory.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dir < 0) return false;
+        bool ok = false;
+        if (::flock(dir, LOCK_EX) == 0) {
+            const auto path = QFile::encodeName(socketPath_);
+            if (publish) {
+                const auto bound = QFile::encodeName(server_.fullServerName());
+                ok = ::lstat(bound.constData(), &boundSocket_) == 0
+                    && ::rename(bound.constData(), path.constData()) == 0;
+            } else {
+                struct stat current{};
+                ok = ::lstat(path.constData(), &current) == 0
+                    && current.st_dev == boundSocket_.st_dev && current.st_ino == boundSocket_.st_ino
+                    && ::unlink(path.constData()) == 0;
+            }
+        }
+        ::close(dir);
+        return ok;
     }
 
     void setupControlSocket() {
         const QString base = QDir::homePath() + QStringLiteral("/.dsh/voice-enhance");
         QDir().mkpath(base);
         socketPath_ = base + QStringLiteral("/control.sock");
-        QLocalServer::removeServer(socketPath_);
-        if (!server_.listen(socketPath_)) return;
+        const QString privatePath = socketPath_ + QLatin1Char('.') + QString::number(::getpid());
+        if (!server_.listen(privatePath)) return;
+        if (!updateControlPath(true)) {
+            server_.close();
+            return;
+        }
         connect(&server_, &QLocalServer::newConnection, this, [this]() {
             while (QLocalSocket *sock = server_.nextPendingConnection()) {
                 connect(sock, &QLocalSocket::readyRead, this, [this, sock]() {
@@ -421,6 +439,7 @@ private:
     bool leftSuper_ = false, rightSuper_ = false;
     QLocalServer server_;
     QString socketPath_;
+    struct stat boundSocket_{};
 };
 
 } // namespace saylo

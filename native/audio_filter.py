@@ -11,6 +11,7 @@ import os
 import time
 import uuid
 from dataclasses import dataclass
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ DEFAULT_VOICEPRINT_PATH = Path.home() / ".dsh" / "voice-enhance" / "voiceprint.j
 GTCRN_FILE = "gtcrn_simple.onnx"
 SILERO_VAD_FILE = "silero_vad.onnx"
 CAMPPLUS_FILE = "campplus_zh_en.onnx"
+MAX_SAMPLES = 24
 
 
 @dataclass
@@ -34,6 +36,31 @@ class FilterResult:
     total_segments: int = 0
     speech_seconds: float = 0.0
     all_segments_kept: bool = True
+    rejected_speech_seconds: float = 0.0
+
+
+@dataclass
+class _ScoredSegment:
+    samples: np.ndarray
+    embedding: np.ndarray
+    score: float
+
+
+def _retain_owner(
+    scored: list[_ScoredSegment], threshold: float, count: int, allow_solo: bool
+) -> list[np.ndarray]:
+    verified = any(
+        s.score >= (max(0.24, threshold - 0.10) if s.samples.size < SAMPLE_RATE else threshold)
+        for s in scored
+    )
+    if verified:
+        floor = max(0.22, threshold - 0.14)
+    else:
+        solo_floor = 0.22 if count < 6 else max(0.24, threshold - 0.17)
+        if not allow_solo or not any(s.score >= solo_floor for s in scored):
+            return []
+        floor = max(0.18, solo_floor - 0.06)
+    return [s.samples for s in scored if s.score >= floor]
 
 
 def _l2_normalize(vec: np.ndarray) -> np.ndarray:
@@ -69,6 +96,7 @@ class AudioFilterEngine:
         self._speaker = None
         self._voiceprint: dict[str, Any] | None = None
         self._voiceprint_mtime: float = -1.0
+        self.profile_generation = 0
 
     def _import_sherpa(self):
         if not self._sherpa_checked:
@@ -306,23 +334,27 @@ class AudioFilterEngine:
                 f"有效人声过短（{speech_sec:.1f}s），请至少说 1-3 秒 · Speech too short ({speech_sec:.1f}s)"
             )
         emb = self.compute_embedding(speech)
+        self._append_sample(self._load_voiceprint(), emb, speech_sec)
+        self.profile_generation += 1
+        return {
+            **self.voiceprint_status(),
+            "durationSec": round(speech_sec, 2),
+        }
 
-        existing = self._load_voiceprint()
+    def _append_sample(self, existing: dict[str, Any] | None, emb: np.ndarray, speech_sec: float) -> None:
         samples: list[dict[str, Any]] = []
         if isinstance(existing, dict) and isinstance(existing.get("samples"), list):
             for s in existing["samples"]:
                 if isinstance(s, dict) and isinstance(s.get("embedding"), list) and len(s["embedding"]) == emb.size:
                     samples.append(s)
 
-        # Keep up to 5 most recent enrollment samples.
         samples.append({
             "id": uuid.uuid4().hex[:10],
             "createdAt": int(time.time() * 1000),
             "durationSec": round(speech_sec, 2),
             "embedding": [round(float(x), 6) for x in emb.tolist()],
         })
-        if len(samples) > 5:
-            samples = samples[-5:]
+        samples = samples[-MAX_SAMPLES:]
 
         matrix = np.stack([np.asarray(s["embedding"], dtype=np.float32) for s in samples], axis=0)
         centroid = _l2_normalize(matrix.mean(axis=0))
@@ -335,27 +367,40 @@ class AudioFilterEngine:
             "centroid": [round(float(x), 6) for x in centroid.tolist()],
         }
         self._save_voiceprint(payload)
-        return {
-            **self.voiceprint_status(),
-            "durationSec": round(speech_sec, 2),
-        }
 
     def clear_voiceprint(self) -> dict[str, Any]:
         if self.voiceprint_path.exists():
             self.voiceprint_path.unlink()
         self._voiceprint = None
         self._voiceprint_mtime = -1.0
+        self.profile_generation += 1
         return self.voiceprint_status()
 
-    def _score_embedding(self, emb: np.ndarray, vp: dict[str, Any]) -> float:
-        centroid = _l2_normalize(np.asarray(vp["centroid"], dtype=np.float32))
-        best = float(np.dot(emb, centroid))
+    def _max_sample_cosine(self, emb: np.ndarray, vp: dict[str, Any]) -> float:
+        best = -1.0
         for s in vp.get("samples") or []:
             vec = s.get("embedding")
             if isinstance(vec, list) and len(vec) == emb.size:
                 sample_score = float(np.dot(emb, _l2_normalize(np.asarray(vec, dtype=np.float32))))
-                best = max(best, sample_score * 0.97)
+                best = max(best, sample_score)
         return best
+
+    def _score_embedding(self, emb: np.ndarray, vp: dict[str, Any]) -> float:
+        centroid = _l2_normalize(np.asarray(vp["centroid"], dtype=np.float32))
+        return max(float(np.dot(emb, centroid)), self._max_sample_cosine(emb, vp) * 0.97)
+
+    def _maybe_adapt(self, vp: dict[str, Any] | None, scored: list[_ScoredSegment], threshold: float) -> None:
+        count = len(vp["samples"]) if vp else 0
+        candidate = max(scored, key=lambda s: s.samples.size, default=None)
+        min_samples = 12_800 if count < 6 else 19_200
+        if candidate is None or candidate.samples.size < min_samples:
+            return
+        if candidate.score < max(threshold - 0.05, 0.36):
+            return
+        novelty_cap = 0.92 if count >= MAX_SAMPLES else 0.94
+        if vp and count >= 8 and self._max_sample_cosine(candidate.embedding, vp) >= novelty_cap:
+            return
+        self._append_sample(vp, candidate.embedding, candidate.samples.size / SAMPLE_RATE)
 
     def filter_pcm(
         self,
@@ -365,16 +410,22 @@ class AudioFilterEngine:
         noise_suppression: bool = True,
         speaker_lock: bool = False,
         speaker_threshold: float = 0.45,
+        auto_voiceprint: bool = False,
+        profile_generation: int | None = None,
     ) -> FilterResult:
         if pcm.size == 0:
             return FilterResult(pcm=pcm, filtered="no_speech", all_segments_kept=False)
 
+        if profile_generation is None:
+            profile_generation = self.profile_generation
         avail = self.availability()
-        vp = self._load_voiceprint() if speaker_lock else None
-        active_speaker_lock = bool(speaker_lock and vp and avail["voiceprintReady"])
+        auto_adapt = auto_voiceprint and avail["voiceprintReady"]
+        vp = self._load_voiceprint() if (speaker_lock or auto_adapt) and avail["voiceprintReady"] else None
+        count = len(vp["samples"]) if vp else 0
+        active_speaker_lock = bool(speaker_lock and vp and (not auto_adapt or count >= 3))
         active_noise = bool(noise_suppression and avail["noiseFilterReady"])
 
-        if not active_noise and not active_speaker_lock:
+        if not active_noise and not active_speaker_lock and not auto_adapt:
             return FilterResult(
                 pcm=pcm,
                 filtered=None,
@@ -385,7 +436,7 @@ class AudioFilterEngine:
             )
 
         # Ensure acoustic domain matches enrollment (GTCRN-denoised) for VAD and speaker scoring.
-        need_denoise = not already_denoised and avail["denoiserReady"] and (active_noise or active_speaker_lock)
+        need_denoise = not already_denoised and avail["denoiserReady"]
         clean_pcm = self.denoise_offline(pcm) if need_denoise else pcm
         output_source_pcm = clean_pcm if (active_noise or already_denoised) else pcm
 
@@ -400,63 +451,43 @@ class AudioFilterEngine:
                 all_segments_kept=False,
             )
 
-        total_speech_sec = sum(seg.size for seg in segments) / float(SAMPLE_RATE)
-
-        if not active_speaker_lock:
-            return FilterResult(
-                pcm=output_source_pcm,
-                filtered=None,
-                kept_segments=len(segments),
-                total_segments=len(segments),
-                speech_seconds=round(total_speech_sec, 3),
-                all_segments_kept=True,
+        kept = segments
+        score_out = None
+        if active_speaker_lock or auto_adapt:
+            scored = []
+            for seg in segments:
+                if seg.size >= 1600:
+                    emb = self.compute_embedding(seg)
+                    score = self._score_embedding(emb, vp) if vp else 1.0
+                    scored.append(_ScoredSegment(seg, emb, score))
+            if vp and scored:
+                score_out = round(max(s.score for s in scored), 3)
+            solo = auto_adapt and all(
+                np.dot(a.embedding, b.embedding) >= 0.38 for a, b in combinations(scored, 2)
             )
+            if active_speaker_lock:
+                kept = _retain_owner(scored, speaker_threshold, count, solo)
+            if solo and len(kept) == len(segments) and profile_generation == self.profile_generation:
+                self._maybe_adapt(vp, scored, speaker_threshold)
 
-        assert vp is not None
-        kept: list[np.ndarray] = []
-        best_score = -1.0
-        for seg in segments:
-            seg_sec = seg.size / float(SAMPLE_RATE)
-            if seg.size < 1600:
-                continue
-            emb = self.compute_embedding(seg)
-            score = self._score_embedding(emb, vp)
-            if score > best_score:
-                best_score = score
-            # Give a modest grace margin on ultra-short (<0.8s) command words ("允许", "发送").
-            effective_thresh = max(0.25, speaker_threshold - 0.06) if seg_sec < 0.8 else speaker_threshold
-            if score >= effective_thresh:
-                kept.append(seg)
-
-        score_out = round(best_score, 3) if best_score > -1.0 else None
+        total_samples = sum(seg.size for seg in segments)
+        kept_samples = sum(seg.size for seg in kept)
         if not kept:
-            return FilterResult(
-                pcm=np.zeros(0, dtype=np.float32),
-                filtered="non_owner",
-                speaker_score=score_out,
-                kept_segments=0,
-                total_segments=len(segments),
-                speech_seconds=0.0,
-                all_segments_kept=False,
-            )
-
-        pad = np.zeros(int(0.12 * SAMPLE_RATE), dtype=np.float32)
-        if len(kept) == 1:
-            joined = np.concatenate([pad, kept[0], pad])
-        else:
+            output_source_pcm = np.zeros(0, dtype=np.float32)
+        elif active_speaker_lock:
+            pad = np.zeros(int(0.12 * SAMPLE_RATE), dtype=np.float32)
             pieces: list[np.ndarray] = [pad]
             for seg in kept:
-                pieces.append(seg)
-                pieces.append(pad)
-            joined = np.concatenate(pieces)
+                pieces.extend((seg, pad))
+            output_source_pcm = np.concatenate(pieces)
 
-        kept_sec = sum(seg.size for seg in kept) / float(SAMPLE_RATE)
         return FilterResult(
-            pcm=joined,
-            filtered=None,
+            pcm=output_source_pcm,
+            filtered=None if kept else "non_owner",
             speaker_score=score_out,
             kept_segments=len(kept),
             total_segments=len(segments),
-            speech_seconds=round(kept_sec, 3),
+            speech_seconds=round(kept_samples / SAMPLE_RATE, 3),
+            rejected_speech_seconds=round((total_samples - kept_samples) / SAMPLE_RATE, 3),
             all_segments_kept=(len(kept) == len(segments)),
         )

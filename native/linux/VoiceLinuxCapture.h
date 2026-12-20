@@ -1,17 +1,20 @@
 #pragma once
 
+#include "../VoicePCMBuffer.h"
+
 #include <QByteArray>
 #include <QObject>
+#include <QString>
 #include <QTimer>
+#include <QtEndian>
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
-#include <deque>
 #include <functional>
 #include <mutex>
 #include <thread>
-#include <vector>
 
 #include <pulse/error.h>
 #include <pulse/simple.h>
@@ -31,15 +34,13 @@ public:
     std::function<void(QString)> onCaptureError;
     static constexpr int kSampleRate = 16000;
     static constexpr int kBytesPerMs = (kSampleRate * 2) / 1000; // 32 bytes/ms
-    static constexpr int kPreRollBytes = 320 * kBytesPerMs;      // 320 ms
     static constexpr int kChunkBytes = 160 * kBytesPerMs;        // 160 ms
     static constexpr int kReadBytes = 20 * kBytesPerMs;          // 20 ms low-latency frames
-    static constexpr int kMaxCaptureBytes = 120 * 1000 * kBytesPerMs;
 
     explicit AudioCapture(QObject *parent = nullptr) : QObject(parent) {
         smartIdleTimer_.setSingleShot(true);
         connect(&smartIdleTimer_, &QTimer::timeout, this, [this]() {
-            if (!recording_.load() && warmMode_ == WarmMode::Smart) {
+            if (!recording_ && warmMode_ == WarmMode::Smart) {
                 stopStream();
             }
         });
@@ -58,104 +59,110 @@ public:
 
         if (warmMode_ == WarmMode::Always) {
             smartIdleTimer_.stop();
-            ensureStreamRunning();
-        } else if (warmMode_ == WarmMode::Off && !recording_.load()) {
+            if (!recording_) ensureStreamRunning();
+        } else if (warmMode_ == WarmMode::Off && !recording_) {
             smartIdleTimer_.stop();
             stopStream();
         }
     }
 
-    bool startRecording(bool emitChunks = true) {
+    void startRecording(bool includePreRoll, bool withholdStreaming) {
         smartIdleTimer_.stop();
-        if (!ensureStreamRunning()) return false;
-        std::lock_guard<std::mutex> lock(mu_);
-        recorded_.clear();
-        pendingChunk_.clear();
-        tailAnchor_ = 0;
-        emitChunks_ = emitChunks;
-        if (!preRoll_.empty()) {
-            recorded_.insert(recorded_.end(), preRoll_.begin(), preRoll_.end());
-        }
-        recording_.store(true);
-        return true;
+        const bool warm = running_.load() && warmMode_ != WarmMode::Off;
+        ensureStreamRunning();
+        std::lock_guard lock(mu_);
+        pcm_.startRecording(warm && includePreRoll, withholdStreaming);
+        recording_ = true;
     }
 
-    // Split currently recorded audio as directive and keep recording seamlessly for the body.
-    QByteArray splitDirective(bool emitChunksForBody = true) {
-        std::lock_guard<std::mutex> lock(mu_);
-        QByteArray directive(recorded_.data(), static_cast<int>(recorded_.size()));
-        recorded_.clear();
-        pendingChunk_.clear();
-        tailAnchor_ = 0;
-        emitChunks_ = emitChunksForBody;
-        return directive;
-    }
-
-    void stopAfterTail(int tailMs, std::function<void(CaptureResult)> onDone) {
+    void setStreamingAllowed(bool allowed) {
         {
-            std::lock_guard<std::mutex> lock(mu_);
-            tailAnchor_ = recorded_.size();
-            emitChunks_ = false;
+            std::lock_guard lock(mu_);
+            pcm_.setStreamingAllowed(allowed);
         }
-        const int waitMs = std::max(0, tailMs);
-        QTimer::singleShot(waitMs, this, [this, onDone = std::move(onDone)]() {
-            CaptureResult res;
-            {
-                std::lock_guard<std::mutex> lock(mu_);
-                recording_.store(false);
-                res.fullPcm = QByteArray(recorded_.data(), static_cast<int>(recorded_.size()));
-                if (tailAnchor_ <= recorded_.size()) {
-                    const size_t tailLen = recorded_.size() - tailAnchor_;
-                    res.tailPcm = QByteArray(recorded_.data() + tailAnchor_, static_cast<int>(tailLen));
-                }
-                res.durationMs = static_cast<int>(recorded_.size() / kBytesPerMs);
-                recorded_.clear();
-                pendingChunk_.clear();
-                tailAnchor_ = 0;
-            }
-            scheduleIdleCooldown();
-            onDone(std::move(res));
-        });
+        if (allowed) drainChunks();
+    }
+
+    QByteArray splitDirective() {
+        std::lock_guard lock(mu_);
+        return toByteArray(pcm_.splitDirectiveAndResetBody());
+    }
+
+    CaptureResult finishRecording() {
+        CaptureResult result;
+        {
+            std::lock_guard lock(mu_);
+            recording_ = false;
+            result.fullPcm = toByteArray(pcm_.fullRecording());
+            result.tailPcm = toByteArray(pcm_.consumeTail());
+            result.durationMs = static_cast<int>(result.fullPcm.size() / kBytesPerMs);
+            pcm_.reset();
+        }
+        scheduleIdleCooldown();
+        return result;
     }
 
     void cancelRecording() {
         {
-            std::lock_guard<std::mutex> lock(mu_);
-            recording_.store(false);
-            recorded_.clear();
-            pendingChunk_.clear();
-            tailAnchor_ = 0;
-            emitChunks_ = false;
+            std::lock_guard lock(mu_);
+            recording_ = false;
+            pcm_.reset();
         }
         scheduleIdleCooldown();
     }
 
     static double computeRms(const QByteArray &pcm) {
-        const int count = pcm.size() / 2;
+        const qsizetype count = pcm.size() / 2;
         if (count <= 0) return 0.0;
-        const auto *samples = reinterpret_cast<const int16_t *>(pcm.constData());
         double sum = 0.0;
-        for (int i = 0; i < count; ++i) {
-            const double v = static_cast<double>(samples[i]) / 32768.0;
+        for (qsizetype i = 0; i < count; ++i) {
+            const double v = qFromLittleEndian<qint16>(pcm.constData() + 2 * i) / 32768.0;
             sum += v * v;
         }
         return std::sqrt(sum / count);
     }
 
 private:
-    bool ensureStreamRunning() {
-        if (running_.load()) return true;
+    static QByteArray toByteArray(const VoicePCMBuffer::Bytes &bytes) {
+        return QByteArray(reinterpret_cast<const char *>(bytes.data()), static_cast<qsizetype>(bytes.size()));
+    }
+
+    // Only the Qt thread advances the cursor, immediately before synchronous emission.
+    // If key-up beats a queued wake-up, the unpopped bytes go into consumeTail().
+    void drainChunks() {
+        if (!onAudioChunk) return;
+        for (;;) {
+            VoicePCMBuffer::Bytes chunk;
+            {
+                std::lock_guard lock(mu_);
+                if (!recording_) return;
+                chunk = pcm_.drainReadyChunk(kChunkBytes);
+            }
+            if (chunk.empty()) return;
+            onAudioChunk(toByteArray(chunk));
+        }
+    }
+
+    void ensureStreamRunning() {
+        if (running_.load()) return;
+        // A failed PulseAudio open/read leaves a finished but still joinable thread.
+        if (worker_.joinable()) worker_.join();
+        pcm_.reset();
         running_.store(true);
-        worker_ = std::thread([this]() { captureLoop(); });
-        return true;
+        worker_ = std::thread([this, stream = ++streamId_]() { captureLoop(stream); });
     }
 
     void stopStream() {
         running_.store(false);
-        recording_.store(false);
-        if (worker_.joinable()) {
-            worker_.join();
-        }
+        if (worker_.joinable()) worker_.join();
+        ++streamId_;
+    }
+
+    void reportFailure(quint64 stream, const QString &message) {
+        running_.store(false);
+        QMetaObject::invokeMethod(this, [this, stream, message]() {
+            if (stream == streamId_ && onCaptureError) onCaptureError(message);
+        }, Qt::QueuedConnection);
     }
 
     void scheduleIdleCooldown() {
@@ -166,7 +173,7 @@ private:
         }
     }
 
-    void captureLoop() {
+    void captureLoop(quint64 stream) {
         pa_sample_spec ss{};
         ss.format = PA_SAMPLE_S16LE;
         ss.rate = kSampleRate;
@@ -189,66 +196,40 @@ private:
             &err
         );
         if (!pa) {
-            running_.store(false);
             const QString msg = QStringLiteral("PipeWire/PulseAudio capture failed: %1")
                                     .arg(QString::fromUtf8(pa_strerror(err)));
-            QMetaObject::invokeMethod(this, [this, msg]() { if (onCaptureError) onCaptureError(msg); }, Qt::QueuedConnection);
+            reportFailure(stream, msg);
             return;
         }
 
-        std::vector<char> buf(kReadBytes);
+        std::array<std::uint8_t, kReadBytes> buf;
         int levelCounter = 0;
         while (running_.load()) {
             if (pa_simple_read(pa, buf.data(), buf.size(), &err) < 0) {
                 const QString msg = QStringLiteral("Audio read failed: %1")
                                         .arg(QString::fromUtf8(pa_strerror(err)));
-                QMetaObject::invokeMethod(this, [this, msg]() { if (onCaptureError) onCaptureError(msg); }, Qt::QueuedConnection);
+                reportFailure(stream, msg);
                 break;
             }
 
-            // Compute instantaneous level every ~40ms for the Dynamic Island waveform.
-            if (++levelCounter >= 2) {
-                levelCounter = 0;
-                const auto *s = reinterpret_cast<const int16_t *>(buf.data());
-                const int n = static_cast<int>(buf.size() / 2);
-                double sum = 0.0;
-                for (int i = 0; i < n; ++i) {
-                    const double v = static_cast<double>(s[i]) / 32768.0;
-                    sum += v * v;
+            {
+                std::lock_guard lock(mu_);
+                if (!recording_) {
+                    pcm_.appendPreRoll(buf.data(), buf.size());
+                    continue;
                 }
-                const float lvl = static_cast<float>(std::min(1.0, std::sqrt(sum / std::max(1, n)) * 5.0));
-                if (recording_.load()) {
-                    QMetaObject::invokeMethod(this, [this, lvl]() { if (onAudioLevel) onAudioLevel(lvl); }, Qt::QueuedConnection);
-                }
+                pcm_.appendRecording(buf.data(), buf.size());
             }
 
-            QByteArray emitChunk;
-            {
-                std::lock_guard<std::mutex> lock(mu_);
-                if (recording_.load()) {
-                    if (recorded_.size() + buf.size() <= static_cast<size_t>(kMaxCaptureBytes)) {
-                        recorded_.insert(recorded_.end(), buf.begin(), buf.end());
-                    }
-                    if (emitChunks_) {
-                        pendingChunk_.insert(pendingChunk_.end(), buf.begin(), buf.end());
-                        if (pendingChunk_.size() >= static_cast<size_t>(kChunkBytes)) {
-                            emitChunk = QByteArray(pendingChunk_.data(), static_cast<int>(pendingChunk_.size()));
-                            pendingChunk_.clear();
-                        }
-                    }
-                } else {
-                    preRoll_.insert(preRoll_.end(), buf.begin(), buf.end());
-                    while (preRoll_.size() > static_cast<size_t>(kPreRollBytes)) {
-                        preRoll_.pop_front();
-                    }
-                }
-            }
-            if (!emitChunk.isEmpty()) {
-                QMetaObject::invokeMethod(
-                    this,
-                    [this, chunk = std::move(emitChunk)]() mutable { if (onAudioChunk) onAudioChunk(std::move(chunk)); },
-                    Qt::QueuedConnection
-                );
+            // Coalesce chunk wake-ups with the ~40 ms Dynamic Island level updates.
+            if (++levelCounter >= 2) {
+                levelCounter = 0;
+                const auto frame = QByteArray::fromRawData(reinterpret_cast<const char *>(buf.data()), kReadBytes);
+                const float level = static_cast<float>(std::min(1.0, computeRms(frame) * 5.0));
+                QMetaObject::invokeMethod(this, [this, level]() {
+                    if (recording_ && onAudioLevel) onAudioLevel(level);
+                    drainChunks();
+                }, Qt::QueuedConnection);
             }
         }
 
@@ -257,14 +238,11 @@ private:
     }
 
     std::atomic<bool> running_{false};
-    std::atomic<bool> recording_{false};
+    quint64 streamId_ = 0;
     std::thread worker_;
     std::mutex mu_;
-    std::deque<char> preRoll_;
-    std::vector<char> recorded_;
-    std::vector<char> pendingChunk_;
-    size_t tailAnchor_ = 0;
-    bool emitChunks_ = false;
+    bool recording_ = false;
+    VoicePCMBuffer pcm_;
     WarmMode warmMode_ = WarmMode::Smart;
     QTimer smartIdleTimer_;
 };

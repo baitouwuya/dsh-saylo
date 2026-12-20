@@ -17,7 +17,7 @@ const commands = worker => worker.sent.map(m => m.cmd)
 const accepted = { tailPcmBase64: b64(9), filtered: null, allSegmentsKept: true, speakerScore: 0.81 }
 const context = { appName: 'Notes', pid: 123 }
 
-function fixture(t, { rustReply, asrReply, asrReady, missing = false, settings, approvals } = {}) {
+function fixture(t, { rustReply, asrReply, asrReady, missing = false, settings, approvals, imeMemory } = {}) {
   const modelsDir = mkdtempSync(join(tmpdir(), 'dsh-audio-'))
   const voiceprintPath = join(modelsDir, 'voiceprint.json')
   for (const model of ['gtcrn_simple', 'silero_vad', 'campplus_zh_en']) writeFileSync(join(modelsDir, `${model}.onnx`), '')
@@ -36,14 +36,14 @@ function fixture(t, { rustReply, asrReply, asrReady, missing = false, settings, 
   const stt = createSttProviders(ctx, () => options, { audioCore, pythonPath: process.execPath, workerPath: import.meta.filename,
     modelsDir, voiceprintPath, spawnImpl: asr.spawnImpl, idleUnloadMs: 0 })
   const sessions = { current() {}, stop() {}, send: assert.fail }
-  const voice = createVoice(ctx, sessions, () => options, approvals, undefined, stt, undefined, audioCore)
+  const voice = createVoice(ctx, sessions, () => options, approvals, undefined, stt, undefined, audioCore, imeMemory)
   const submit = id => voice.submitAudioBuffer(id, Buffer.alloc(6400), 'pcm', context, text => pasted.push(text), pcm(3))
   t.after(async () => {
     voice.discard()
     await Promise.all([audioCore.dispose(), stt.dispose()])
     rmSync(modelsDir, { recursive: true, force: true })
   })
-  return { audioCore, stt, rust, asr, options, releases, pasted, voice, submit, voiceprintPath, wavs }
+  return { ctx, audioCore, stt, rust, asr, options, releases, pasted, voice, submit, voiceprintPath, wavs }
 }
 
 test('audio binary names and endpoint settings are platform and type specific', () => {
@@ -297,48 +297,197 @@ test('short single-word utterance gated by live VAD flushes full denoised audio 
   assert.deepEqual(f.pasted, ['release'])
 })
 
-test('speculative parallel polish launches during pause and is reused at finish without a second LLM call', async t => {
-  let llmCalls = 0
-  let rustStep = 0
+function polishFixture(t, outputs, { finalAudio = accepted, settings, imeMemory } = {}) {
+  const calls = [], previews = []
+  let partial, finalText, vad
   const f = fixture(t, {
-    settings: { dictationPolish: true, autoStopOnPause: false },
-    rustReply: m => {
-      if (m.cmd === 'stream_finish') return accepted
-      rustStep++
-      return rustStep === 1
-        ? { pcmBase64: b64(7), speechDetected: true, isSpeaking: true, trailingSilenceMs: 0, endpointReached: false }
-        : { pcmBase64: b64(8), speechDetected: true, isSpeaking: false, trailingSilenceMs: 450, endpointReached: false }
-    },
-    asrReply: m => m.cmd === 'stream_chunk' ? { text: '今天天气很不错啊' } : { text: '今天天气很不错啊。' },
+    settings: { dictationPolish: true, autoStopOnPause: false, ...settings }, imeMemory,
+    rustReply: m => m.cmd === 'stream_finish' ? finalAudio : { pcmBase64: b64(7), ...vad },
+    asrReply: m => m.cmd === 'stream_chunk' ? partial : { text: finalText },
   })
-  // Inject a mock LLM onto the voice ctx via prepareCall
-  const origBegin = f.voice.begin
-  const llm = {
-    async prepareCall(route) {
-      llmCalls++
-      return {
-        config: route,
-        async *stream() {
-          yield { type: 'text-delta', text: '今天天气很不错。' }
-          yield { type: 'finish', reason: { kind: 'stop' } }
-        },
-      }
+  f.ctx.on('voice-enhance/partial', event => previews.push(event.text))
+  f.ctx.get = () => ({
+    prepareCall(route, signal) {
+      return { config: route, async *stream({ messages }) {
+        const payload = JSON.parse(messages[0].content[0].text)
+        const index = calls.push({ ...payload, signal }) - 1
+        yield { type: 'text-delta', text: await outputs[index] }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      } }
     },
+  })
+  const id = f.voice.begin()
+  async function chunk(text, stableText, meta = {}, live) {
+    partial = { text, stableText }
+    vad = { speechDetected: true, isSpeaking: true, ...meta }
+    f.voice.pushChunk(id, pcm(1), live)
+    await tick()
   }
-  // Create a voice instance with llm available on ctx
-  const ctx2 = new EventEmitter()
-  ctx2.get = k => k === 'llm' ? llm : undefined
-  ctx2.speechController = { catalog: () => ({ providers: [{ id: QWEN_PROVIDER_ID, preparation: { phase: 'ready' } }] }) }
-  const pasted2 = []
-  const v2 = createVoice(ctx2, { current() {}, stop() {}, send: assert.fail }, () => f.options, undefined, undefined, f.stt, undefined, f.audioCore)
-  const id = v2.begin()
-  v2.pushChunk(id, pcm(1), context)
-  await tick(); await tick()
-  v2.pushChunk(id, pcm(2), context)
-  await tick(); await tick()
-  assert.equal(llmCalls, 1) // Speculative polish already launched before F5 release!
-  await v2.submitAudioBuffer(id, Buffer.alloc(6400), 'pcm', context, text => pasted2.push(text), pcm(3))
-  assert.equal(llmCalls, 1) // Reused speculative polish — zero second LLM call!
-  assert.deepEqual(pasted2, ['今天天气很不错。'])
-  void origBegin
+  function finish(text, live = context) {
+    finalText = text
+    return f.voice.submitAudioBuffer(id, Buffer.alloc(6400), 'pcm', live, text => f.pasted.push(text), pcm(3))
+  }
+  return { ...f, calls, previews, chunk, finish, id }
+}
+
+const pause = { isSpeaking: false, trailingSilenceMs: 450 }
+const sentence = '我们决定下周三下午三点在会议室一起讨论新项目。'
+const correction = '不对，我刚才说错了，时间改成下周四上午十点。'
+const tail = '请记得带上最新的设计方案'
+
+test('speculative parallel polish launches during pause and is reused at finish without a second LLM call', async t => {
+  const f = polishFixture(t, ['今天天气很不错。'])
+  await f.chunk('今天天气很不错啊', '', {}, context)
+  await f.chunk('今天天气很不错啊', '', pause)
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.calls[0].appName, 'Notes')
+  await f.finish('今天天气很不错啊。')
+  assert.equal(f.calls.length, 1)
+  assert.deepEqual(f.pasted, ['今天天气很不错。'])
+})
+
+test('VAD onset and pending silence flush every clean PCM chunk exactly once', async t => {
+  let step = 0
+  const f = fixture(t, { rustReply: m => {
+    if (m.cmd === 'stream_finish') return accepted
+    if (m.cmd !== 'stream_chunk') return {}
+    return { pcmBase64: b64(++step), speechDetected: step >= 4, isSpeaking: step === 4, trailingSilenceMs: step > 4 ? 2800 : 0 }
+  } })
+  const id = f.voice.begin()
+  for (let n = 1; n <= 6; n++) {
+    f.voice.pushChunk(id, pcm(n))
+    await tick()
+  }
+  await f.submit(id)
+  assert.deepEqual(commands(f.asr), ['stream_start', 'stream_chunk', 'stream_finish'])
+  assert.deepEqual(f.asr.sent.slice(1).map(m => Buffer.from(m.pcmBase64, 'base64')), [
+    Buffer.concat([1, 2, 3, 4].map(pcm)), Buffer.concat([5, 6, 9].map(pcm)),
+  ])
+})
+
+test('only a small mixed-speaker interruption with successful live ASR can skip verified offline ASR', async t => {
+  for (const [keptSpeechSeconds, rejectedSpeechSeconds, keptSegments, fail, rerun] of [
+    [30, 0.5, 1, false, false], [30, 0.6, 1, false, true], [2, 0.4, 1, false, true],
+    [30, 0.1, 0, false, true], [30, 0.1, 1, true, true],
+  ]) {
+    const owner = Buffer.from('RIFFverified').toString('base64')
+    const f = fixture(t, {
+      rustReply: m => m.cmd === 'stream_finish'
+        ? { ...accepted, allSegmentsKept: false, keptSegments, keptSpeechSeconds, rejectedSpeechSeconds, ownerWavBase64: owner }
+        : { pcmBase64: b64(7), speechDetected: true },
+      asrReply: m => m.cmd === 'stream_finish' && fail ? { ok: false, error: 'decode failed' } : { text: m.cmd },
+    })
+    const id = f.voice.begin()
+    f.voice.pushChunk(id, pcm(1))
+    await f.submit(id)
+    assert.deepEqual(f.pasted, [rerun ? 'transcribe' : 'stream_finish'])
+    assert.equal(f.voice.liveStatus().lastReranOffline, rerun)
+    if (rerun) assert.equal(f.asr.sent.at(-1).wavBase64, owner)
+    else assert.deepEqual(commands(f.asr), ['stream_start', 'stream_chunk', 'stream_finish'])
+  }
+})
+
+test('stable clauses serialize, preview the polished prefix plus unpolished speech, revise only the previous clause, then polish only the tail', async t => {
+  const first = Promise.withResolvers(), second = Promise.withResolvers()
+  const next = '还有其他部门的同事也会参加这次讨论会。'
+  const stable = sentence + next + correction
+  const f = polishFixture(t, [first.promise, second.promise, '其他部门周四参会。', '请带上最新设计方案。'])
+  await f.chunk(stable + tail, stable, {}, context)
+  await f.chunk(stable + tail, stable)
+  assert.deepEqual(f.calls.map(c => c.spoken), [sentence])
+  first.resolve('周三讨论新项目。')
+  await tick()
+  assert.equal(f.previews.at(-1), '周三讨论新项目。' + next + correction + tail)
+  assert.equal(f.calls[1].committedPrefix, '周三讨论新项目。')
+  assert.equal(f.calls[1].appName, 'Notes')
+  second.resolve('其他部门也会参加。')
+  await tick()
+  assert.equal(f.calls[2].spoken, '其他部门也会参加。' + correction)
+  assert.equal(f.previews.at(-1), '周三讨论新项目。其他部门周四参会。' + tail)
+  await f.finish(stable.replace('下周三', '下周三，') + tail, {})
+  assert.deepEqual(f.calls.map(c => c.spoken), [sentence, next, '其他部门也会参加。' + correction, tail])
+  assert.equal(f.calls[3].committedPrefix, '周三讨论新项目。其他部门周四参会。')
+  assert.deepEqual(f.pasted, ['周三讨论新项目。其他部门周四参会。请带上最新设计方案。'])
+  const last = f.voice.liveStatus()
+  assert.equal(last.lastTargetApp, 'Notes')
+  assert.ok(last.lastAsrMs >= 0 && last.lastPolishMs >= 0)
+  assert.equal(last.lastReranOffline, false)
+})
+
+test('a stable sentence needs an eight-character margin or a 450ms pause; release waits for pending polish without redoing punctuation', async t => {
+  const gate = Promise.withResolvers()
+  const f = polishFixture(t, [gate.promise])
+  await f.chunk(sentence + '1234567', sentence, {}, context)
+  await f.chunk(sentence, sentence, { ...pause, trailingSilenceMs: 449 })
+  assert.equal(f.calls.length, 0)
+  await f.chunk(sentence, sentence, pause)
+  assert.equal(f.calls.length, 1)
+  const pending = f.finish(sentence + '！')
+  await tick()
+  assert.deepEqual(f.pasted, [])
+  gate.resolve('周三开会。')
+  await pending
+  assert.deepEqual(f.pasted, ['周三开会。'])
+  assert.equal(f.calls.length, 1)
+})
+
+test('ASR prefix revision, rejected tail polish and offline owner reruns fall back to whole-utterance dictation', async t => {
+  for (const reason of ['revision', 'tail', 'mixed']) {
+    const finalAudio = reason === 'mixed' ? { ...accepted, allSegmentsKept: false, ownerWavBase64: b64(2) } : accepted
+    const outputs = reason === 'tail' ? ['初稿。', '', '完整润色。'] : ['初稿。', '完整润色。']
+    const f = polishFixture(t, outputs, { finalAudio })
+    await f.chunk(sentence + tail, sentence, {}, context)
+    const final = (reason === 'revision' ? sentence.replace('三', '四') : sentence) + tail
+    await f.finish(final)
+    assert.equal(f.calls.at(-1).spoken, final)
+    assert.deepEqual(f.pasted, ['完整润色。'])
+    assert.equal(f.voice.liveStatus().lastReranOffline, reason === 'mixed')
+  }
+})
+
+test('speculative reuse requires the same app and polish settings, and never runs on a long unstable utterance', async t => {
+  for (const change of [{ appName: 'Mail' }, { polishLevel: 'concise' }, { customPolishPrompt: '简洁' }]) {
+    const f = polishFixture(t, ['初稿', '定稿'])
+    await f.chunk('今天天气很不错', '', pause, context)
+    if (!change.appName) Object.assign(f.options, change)
+    await f.finish('今天天气很不错', change.appName ? change : context)
+    assert.deepEqual(f.pasted, ['定稿'])
+    assert.equal(f.calls.length, 2)
+  }
+  const f = polishFixture(t, [])
+  await f.chunk(sentence + tail, '', pause, context)
+  assert.equal(f.calls.length, 0)
+})
+
+test('speaker lock, a selection and a directive each prevent live polish', async t => {
+  const f = polishFixture(t, [])
+  await f.chunk(sentence + tail, sentence, { speechDetected: undefined }, context)
+  await f.chunk(sentence + tail, sentence, { filtered: 'non_owner' })
+  await f.chunk(sentence + tail, sentence, {}, { selectedText: '保留原文' })
+  await f.chunk('今天天气很不错', '', pause)
+  assert.equal(f.calls.length, 0)
+  const g = polishFixture(t, [], { settings: { cancelEmptyDirective: false } })
+  const directive = g.voice.submitDirectiveAudio(g.id, pcm(1))
+  await g.chunk(sentence + tail, sentence, {}, context)
+  await directive
+  await g.chunk('今天天气很不错', '', pause)
+  assert.equal(g.calls.length, 0)
+})
+
+test('unused live polish aborts on discard, filtered audio, empty ASR, snippet and error', async t => {
+  for (const reason of ['cancel', 'filtered', 'empty', 'snippet', 'error']) {
+    const gate = Promise.withResolvers()
+    const finalAudio = reason === 'filtered' ? { ...accepted, filtered: 'non_owner' }
+      : reason === 'error' ? { ok: false, error: 'filter failed' } : accepted
+    const f = polishFixture(t, [gate.promise], { finalAudio, imeMemory: { matchSnippet: () => reason === 'snippet' ? '快捷短语' : null } })
+    if (reason === 'filtered' || reason === 'snippet') await f.chunk('今天天气很不错', '', pause, context)
+    else await f.chunk(sentence + tail, sentence, {}, context)
+    assert.equal(f.calls[0].signal.aborted, false)
+    if (reason === 'cancel') f.voice.discard(f.id)
+    else if (reason === 'error') await assert.rejects(f.finish(''), /filter failed/)
+    else await f.finish(reason === 'empty' ? '' : sentence + tail)
+    assert.equal(f.calls[0].signal.aborted, true)
+    assert.deepEqual(f.pasted, reason === 'snippet' ? ['快捷短语'] : [])
+    gate.resolve('迟到的润色')
+  }
 })

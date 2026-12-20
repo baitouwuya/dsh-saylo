@@ -7,6 +7,7 @@
 #include <QFontMetrics>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QHideEvent>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QKeyEvent>
@@ -77,6 +78,9 @@ namespace palette {
     inline QColor yellow() { return QColor(255, 214, 10);  }
     inline QColor orange() { return QColor(255, 159, 10);  }
     inline QColor purple() { return QColor(191, 90, 242);  }
+    inline QColor violet() { return QColor(165, 124, 255); }
+    inline QColor indigo() { return QColor(107, 118, 255); }
+    inline QColor amber()  { return QColor(255, 190, 75);  }
     inline QColor pink()   { return QColor(255, 55, 95);   }
 
     inline QColor blend(const QColor &a, const QColor &b, float t) {
@@ -519,9 +523,11 @@ private:
             };
         }
         if (state_ == QStringLiteral("transcribing") || state_ == QStringLiteral("polishing")) {
+            const QColor tint = state_ == QStringLiteral("transcribing") ? palette::violet()
+                : palette::blend(palette::purple(), palette::amber(), 0.25f);
             return {
-                palette::withAlpha(palette::purple(), 0.68f), 1.4,
-                palette::withAlpha(palette::purple(), 0.11f),
+                palette::withAlpha(tint, 0.68f), 1.4,
+                palette::withAlpha(tint, 0.11f),
                 QColor(255, 255, 255, 235)
             };
         }
@@ -633,7 +639,10 @@ private:
         static constexpr float maxHeights[5] = {9.0f, 14.0f, 17.0f, 14.0f, 9.0f};
         const bool processing = (state_ == QStringLiteral("transcribing") || state_ == QStringLiteral("polishing"));
         const bool directive = (state_ == QStringLiteral("directive"));
-        const QColor auraBase = directive ? palette::yellow() : (processing ? palette::purple() : palette::mint());
+        const bool transcribing = state_ == QStringLiteral("transcribing");
+        const QColor startColor = transcribing ? palette::violet() : palette::purple();
+        const QColor endColor = transcribing ? palette::indigo() : palette::amber();
+        const QColor auraBase = directive ? palette::yellow() : (processing ? startColor : palette::mint());
         const float auraAlpha = processing ? 0.20f : std::min(0.34f, 0.16f + amplitude_ * 0.18f);
 
         QRadialGradient aura(center, 10.5);
@@ -660,7 +669,7 @@ private:
             if (directive) {
                 barColor = palette::blend(palette::yellow(), palette::purple(), frac);
             } else if (processing) {
-                barColor = palette::blend(palette::purple(), palette::orange(), frac);
+                barColor = palette::blend(startColor, endColor, frac);
             } else {
                 barColor = palette::blend(palette::mint(), palette::cyan(), frac);
             }
@@ -843,7 +852,7 @@ public:
     static constexpr int kCardWidth = 540;
     static constexpr int kShadowPad = 18;
 
-    std::function<void(QString)> onCopy;
+    std::function<bool(QString)> onCopy;
 
     explicit MarkdownResultCard(QWidget *parent = nullptr) : QWidget(parent) {
         configureOverlayWindow(this, 6, true);
@@ -870,8 +879,8 @@ public:
             "QPushButton:hover { background: rgba(102,212,207,0.30); border-color: rgba(102,212,207,0.72); }"
         ));
         connect(copyBtn_, &QPushButton::clicked, this, [this]() {
-            if (onCopy) onCopy(rawText_);
-            copyBtn_->setText(QStringLiteral("✓ 已复制"));
+            const bool copied = onCopy && onCopy(rawText_);
+            copyBtn_->setText(copied ? QStringLiteral("✓ 已复制") : QStringLiteral("复制失败"));
             QTimer::singleShot(1400, this, [this]() { copyBtn_->setText(QStringLiteral("复制")); });
         });
 
@@ -923,7 +932,19 @@ public:
         connect(&animTimer_, &QTimer::timeout, this, &MarkdownResultCard::tickAnim);
     }
 
-    void showResult(const QString &title, const QString &markdown, bool streaming) {
+    void beginCapture() {
+        hide();
+        captureId_.clear();
+    }
+
+    // A dismissed stream still owns its terminal message, but cannot reopen the card.
+    bool matchesCapture(const QString &captureId) {
+        if (captureId_.isEmpty() && captureId != dismissedCaptureId_) captureId_ = captureId;
+        return captureId == captureId_;
+    }
+
+    bool showResult(const QString &title, const QString &markdown, bool streaming) {
+        if (!captureId_.isEmpty() && captureId_ == dismissedCaptureId_) return false;
         const bool alreadyOpen = isVisible();
         streaming_ = streaming;
         targetBorderBlend_ = streaming ? 0.0f : 1.0f; // 0 = purple, 1 = mint
@@ -950,9 +971,20 @@ public:
         }
         if (!animTimer_.isActive()) animTimer_.start();
         update();
+        return true;
+    }
+
+    void endStream() {
+        dismissedCaptureId_ = captureId_;
+        hide();
     }
 
 protected:
+    void hideEvent(QHideEvent *event) override {
+        dismissedCaptureId_ = captureId_;
+        QWidget::hideEvent(event);
+    }
+
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing, true);
@@ -1009,6 +1041,8 @@ private:
     QTextBrowser *browser_ = nullptr;
     QTimer animTimer_;
     QString rawText_;
+    QString captureId_;
+    QString dismissedCaptureId_;
     bool streaming_ = false;
     float fade_ = 1.0f;
     float borderBlend_ = 1.0f;
@@ -1290,11 +1324,25 @@ public:
         layout_->setSpacing(10);
 
         title_ = new QLabel(this);
+        title_->hide();
+        title_->setTextFormat(Qt::PlainText);
         title_->setWordWrap(true);
         title_->setStyleSheet(QStringLiteral(
             "color: rgba(255,255,255,0.95); font-size: 13px; font-weight: 600; background: transparent;"
         ));
         layout_->addWidget(title_);
+        feedback_ = new QLabel(this);
+        feedback_->setTextFormat(Qt::PlainText);
+        feedback_->setWordWrap(true);
+        feedback_->setStyleSheet(QStringLiteral("color: #b7f5f0; font-size: 12px; background: transparent;"));
+        feedback_->hide();
+        layout_->addWidget(feedback_);
+        feedbackTimer_.setSingleShot(true);
+        connect(&feedbackTimer_, &QTimer::timeout, this, [this]() {
+            feedback_->hide();
+            if (requestId_.isEmpty()) hide();
+            else resizeCard();
+        });
 
         btnRow_ = new QHBoxLayout();
         btnRow_->setSpacing(8);
@@ -1309,31 +1357,29 @@ public:
     }
 
     void setApproval(const QJsonValue &val) {
-        if (!val.isObject()) {
-            requestId_.clear();
-            hide();
-            return;
+        feedbackTimer_.stop();
+        feedback_->hide();
+        while (QLayoutItem *child = btnRow_->takeAt(0)) {
+            delete child->widget();
+            delete child;
         }
         const QJsonObject obj = val.toObject();
-        requestId_ = obj.value(QStringLiteral("requestId")).toString();
+        requestId_ = obj.value(QStringLiteral("id")).toString();
+        title_->setVisible(!requestId_.isEmpty());
         if (requestId_.isEmpty()) {
             hide();
             return;
         }
-        const QString t = obj.value(QStringLiteral("title")).toString(QStringLiteral("等待授权"));
-        const QString s = obj.value(QStringLiteral("summary")).toString();
-        title_->setText(s.isEmpty() ? t : (t + QStringLiteral("\n") + s));
+        const QString title = obj.value(QStringLiteral("title")).toString(QStringLiteral("等待授权"));
+        const QString detail = obj.value(QStringLiteral("detail")).toString();
+        title_->setText(detail.isEmpty() ? title : title + QLatin1Char('\n') + detail);
 
-        while (QLayoutItem *child = btnRow_->takeAt(0)) {
-            if (child->widget()) child->widget()->deleteLater();
-            delete child;
-        }
         const QJsonArray opts = obj.value(QStringLiteral("options")).toArray();
         for (const QJsonValue &ov : opts) {
             const QJsonObject o = ov.toObject();
             const QString id = o.value(QStringLiteral("id")).toString();
             const QString label = o.value(QStringLiteral("label")).toString(id);
-            const bool primary = o.value(QStringLiteral("primary")).toBool();
+            const bool primary = o.value(QStringLiteral("role")).toString() == QStringLiteral("allow");
             auto *btn = new QPushButton(label, this);
             btn->setCursor(Qt::PointingHandCursor);
             btn->setStyleSheet(primary
@@ -1346,27 +1392,20 @@ public:
                     " border: 1px solid rgba(255,255,255,0.14); border-radius: 9px; padding: 6px 14px; font-size: 12.5px; }"
                     "QPushButton:hover { background: rgba(255,255,255,0.18); }"));
             connect(btn, &QPushButton::clicked, this, [this, id]() {
-                const QString req = requestId_;
-                hide();
-                if (onAction) onAction(req, id);
+                for (int i = 0; i < btnRow_->count(); ++i) btnRow_->itemAt(i)->widget()->setEnabled(false);
+                if (onAction) onAction(requestId_, id);
             });
             btnRow_->addWidget(btn);
         }
-        adjustSize();
-        syncLayerSize(this, QSize(kCardWidth + kShadowPad * 2, height()));
-        if (hasKWinBlurSupport() && windowHandle()) {
-            const QRectF cardRect = rect().adjusted(kShadowPad, kShadowPad, -kShadowPad, -kShadowPad);
-            setKWinBlurRegion(windowHandle(), roundedRectRegion(cardRect, 15.0), true);
-        }
-        fade_ = 0.0f;
-        setWindowOpacity(0.0);
-        centerTopX11(this, 60);
-        show();
-        if (hasKWinBlurSupport() && windowHandle()) {
-            const QRectF cardRect = rect().adjusted(kShadowPad, kShadowPad, -kShadowPad, -kShadowPad);
-            setKWinBlurRegion(windowHandle(), roundedRectRegion(cardRect, 15.0), true);
-        }
-        fadeTimer_.start();
+        present();
+    }
+
+    void setFeedback(const QString &requestId, const QString &message) {
+        if (requestId != requestId_ || message.isEmpty()) return;
+        feedback_->setText(message);
+        feedback_->show();
+        present();
+        feedbackTimer_.start(3000);
     }
 
     QString activeRequestId() const { return requestId_; }
@@ -1386,8 +1425,30 @@ protected:
     }
 
 private:
+    void resizeCard() {
+        const int w = kCardWidth + kShadowPad * 2;
+        syncLayerSize(this, QSize(w, layout_->totalHeightForWidth(w)));
+        if (hasKWinBlurSupport() && windowHandle()) {
+            const QRectF cardRect = rect().adjusted(kShadowPad, kShadowPad, -kShadowPad, -kShadowPad);
+            setKWinBlurRegion(windowHandle(), roundedRectRegion(cardRect, 15.0), true);
+        }
+    }
+
+    void present() {
+        resizeCard();
+        if (isVisible()) return;
+        fade_ = 0.0f;
+        setWindowOpacity(0.0);
+        centerTopX11(this, 60);
+        show();
+        resizeCard();
+        fadeTimer_.start();
+    }
+
     QVBoxLayout *layout_ = nullptr;
     QLabel *title_ = nullptr;
+    QLabel *feedback_ = nullptr;
+    QTimer feedbackTimer_;
     QHBoxLayout *btnRow_ = nullptr;
     QTimer fadeTimer_;
     float fade_ = 1.0f;

@@ -64,6 +64,7 @@ test('sttProviders exposes voiceprint status, enroll/clear and forwards audio fi
       sttProvider: QWEN_PROVIDER_ID,
       noiseSuppression: true,
       speakerLock: true,
+      autoVoiceprint: true,
       speakerThreshold: '0.55',
     }), {
       pythonPath: process.execPath,
@@ -101,6 +102,7 @@ test('sttProviders exposes voiceprint status, enroll/clear and forwards audio fi
     const preCmd = sent.find(m => m.cmd === 'preprocess_audio')
     assert.equal(preCmd.noiseSuppression, true)
     assert.equal(preCmd.speakerLock, true)
+    assert.equal(preCmd.autoVoiceprint, true)
     assert.equal(preCmd.speakerThreshold, 0.55)
 
     const stream = stt.openStream(QWEN_PROVIDER_ID, { context: '' })
@@ -109,6 +111,7 @@ test('sttProviders exposes voiceprint status, enroll/clear and forwards audio fi
     assert.equal(fin.speakerScore, 0.81)
     const startCmd = sent.find(m => m.cmd === 'stream_start')
     assert.equal(startCmd.speakerLock, true)
+    assert.equal(startCmd.autoVoiceprint, true)
     assert.equal(startCmd.speakerThreshold, 0.55)
 
     const cleared = await stt.clearVoiceprint()
@@ -117,6 +120,21 @@ test('sttProviders exposes voiceprint status, enroll/clear and forwards audio fi
     await stt.dispose()
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('disabling automatic profile updates still forwards the speaker retention policy', async t => {
+  const { sent, spawnImpl } = makeFakeWorker(() => ({}))
+  const stt = createSttProviders({}, () => ({ ...defaults, speakerLock: true, autoVoiceprint: false }), {
+    pythonPath: process.execPath, spawnImpl,
+  })
+  t.after(() => stt.dispose())
+  await stt.transcribe(QWEN_PROVIDER_ID, mockWave())
+  await stt.openStream(QWEN_PROVIDER_ID).finish()
+  for (const cmd of ['transcribe', 'stream_start']) {
+    const request = sent.find(msg => msg.cmd === cmd)
+    assert.equal(request.speakerLock, true)
+    assert.equal(request.autoVoiceprint, false)
   }
 })
 

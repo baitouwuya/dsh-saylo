@@ -21,6 +21,71 @@ inline void addRoundedRectPath(Gdiplus::GraphicsPath &path, float x, float y, fl
     path.CloseFigure();
 }
 
+inline HWND createOverlay(HINSTANCE instance, const wchar_t *name, WNDPROC proc, void *owner, DWORD extraStyle = WS_EX_NOACTIVATE) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = proc;
+    wc.hInstance = instance;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = name;
+    RegisterClassExW(&wc);
+    return CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | extraStyle,
+                           name, name, WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, owner);
+}
+
+inline void positionOverlay(HWND hwnd, int width, int height, int top) {
+    POINT pt{};
+    GetCursorPos(&pt);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mi);
+    const int x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - width) / 2;
+    SetWindowPos(hwnd, HWND_TOPMOST, x, mi.rcWork.top + top, width, height, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
+
+template <typename Draw>
+void paintOverlay(HWND hwnd, int width, int height, Draw draw) {
+    if (!hwnd) return;
+    HDC screen = GetDC(nullptr);
+    HDC dc = CreateCompatibleDC(screen);
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void *bits = nullptr;
+    HBITMAP image = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (image) {
+        HGDIOBJ old = SelectObject(dc, image);
+        {
+            Gdiplus::Bitmap surface(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE *>(bits));
+            Gdiplus::Graphics g(&surface);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+            g.Clear(Gdiplus::Color(0, 0, 0, 0));
+            draw(g);
+        }
+        POINT origin{};
+        SIZE size{width, height};
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        UpdateLayeredWindow(hwnd, screen, nullptr, &size, dc, &origin, 0, &blend, ULW_ALPHA);
+        SelectObject(dc, old);
+        DeleteObject(image);
+    }
+    DeleteDC(dc);
+    ReleaseDC(nullptr, screen);
+}
+
+inline int wrappedHeight(Gdiplus::Graphics &g, const std::wstring &text, const Gdiplus::Font &font, float width) {
+    if (text.empty()) return 0;
+    Gdiplus::RectF bounds;
+    const Gdiplus::RectF layout(0, 0, width, (text.size() + 1) * font.GetHeight(&g));
+    g.MeasureString(text.c_str(), -1, &font, layout, nullptr, &bounds);
+    return static_cast<int>(std::ceil(bounds.Height));
+}
+
 // 1. 60fps Per-Pixel Alpha Dynamic Island Pill + Detached Left Directive Mini-Pill.
 // Fixed 840x52 transparent top-center stage so expansion never flickers and empty margins pass clicks through.
 class DynamicIslandPill {
@@ -33,20 +98,7 @@ public:
     std::function<void()> onCancelClicked;
 
     void create(HINSTANCE hInst) {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = wndProc;
-        wc.hInstance = hInst;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.lpszClassName = L"DshSayloWinPill";
-        RegisterClassExW(&wc);
-
-        hwnd_ = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            wc.lpszClassName, L"DSH-Saylo", WS_POPUP,
-            0, 0, kStageW, kStageH, nullptr, nullptr, hInst, this
-        );
-        positionTopCenter();
+        hwnd_ = createOverlay(hInst, L"DshSayloWinPill", wndProc, this);
     }
 
     void destroy() {
@@ -116,22 +168,15 @@ public:
 private:
     void positionTopCenter() {
         if (!hwnd_) return;
-        POINT pt{};
-        GetCursorPos(&pt);
-        HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        GetMonitorInfoW(mon, &mi);
-        const int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - kStageW) / 2;
-        const int y = mi.rcWork.top + 14;
-        SetWindowPos(hwnd_, HWND_TOPMOST, x, y, kStageW, kStageH, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        positionOverlay(hwnd_, kStageW, kStageH, 14);
     }
 
     Gdiplus::Color accentColor() const {
         if (state_ == "listening" || state_ == "dictating") return Gdiplus::Color(255, 94, 234, 212);
         if (state_ == "directive") return Gdiplus::Color(255, 196, 152, 255);
         if (state_ == "preparing") return Gdiplus::Color(255, 250, 204, 21);
-        if (state_ == "polishing" || state_ == "transcribing") return Gdiplus::Color(255, 129, 140, 248);
+        if (state_ == "transcribing") return Gdiplus::Color(255, 165, 124, 255);
+        if (state_ == "polishing") return Gdiplus::Color(255, 191, 90, 242);
         if (state_ == "pasted") return Gdiplus::Color(255, 74, 222, 128);
         if (state_ == "copied") return Gdiplus::Color(255, 56, 189, 248);
         if (state_ == "error") return Gdiplus::Color(255, 248, 113, 113);
@@ -176,26 +221,7 @@ private:
     }
 
     void paintLayered() {
-        if (!hwnd_) return;
-        HDC screenDc = GetDC(nullptr);
-        HDC memDc = CreateCompatibleDC(screenDc);
-        BITMAPINFO bmi{};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = kStageW;
-        bmi.bmiHeader.biHeight = -kStageH;
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-        void *bits = nullptr;
-        HBITMAP hBmp = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        HGDIOBJ oldBmp = SelectObject(memDc, hBmp);
-
-        {
-            Gdiplus::Graphics g(memDc);
-            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-            g.Clear(Gdiplus::Color(0, 0, 0, 0));
-
+        paintOverlay(hwnd_, kStageW, kStageH, [this](Gdiplus::Graphics &g) {
             const float pillH = 40.0f;
             const float y = (kStageH - pillH) / 2.0f;
             const int totalW = std::clamp(static_cast<int>(std::round(currentWidth_)), 170, kStageW - 12);
@@ -229,19 +255,24 @@ private:
             Gdiplus::GraphicsPath mp;
             addRoundedRectPath(mp, mainX, y, mainW, pillH, pillH / 2.0f);
             Gdiplus::SolidBrush mainBg(Gdiplus::Color(240, 14, 16, 22));
-            Gdiplus::Pen mainPen(accentColor(), 1.5f);
+            const bool processing = state_ == "transcribing" || state_ == "polishing";
+            const auto start = accentColor();
+            const auto end = state_ == "transcribing" ? Gdiplus::Color(255, 107, 118, 255)
+                : state_ == "polishing" ? Gdiplus::Color(255, 255, 190, 75) : start;
+            Gdiplus::LinearGradientBrush rim(Gdiplus::PointF(mainX, y), Gdiplus::PointF(mainX + mainW, y), start, end);
+            Gdiplus::Pen mainPen(&rim, 1.5f);
             g.FillPath(&mainBg, &mp);
             g.DrawPath(&mainPen, &mp);
 
             const float iconX = mainX + 15.0f;
             const float centerY = y + pillH / 2.0f;
             const bool isCapturing = (state_ == "listening" || state_ == "dictating" || state_ == "directive");
-            Gdiplus::SolidBrush accentBr(accentColor());
-            if (isCapturing) {
+            if (isCapturing || processing) {
+                Gdiplus::LinearGradientBrush accentBr(Gdiplus::PointF(iconX, y), Gdiplus::PointF(iconX + 24, y), start, end);
                 static constexpr float wts[5] = {0.62f, 0.88f, 1.00f, 0.84f, 0.58f};
                 for (int i = 0; i < 5; ++i) {
                     const float wave = 0.30f + 0.70f * std::abs(std::sin(phase_ * 2.4f + i * 0.85f));
-                    const float amp = std::max(0.24f, smoothedLevel_) * wave * wts[i];
+                    const float amp = (processing ? 0.55f : std::max(0.24f, smoothedLevel_)) * wave * wts[i];
                     const float bh = std::max(4.0f, 4.0f + amp * 18.0f);
                     Gdiplus::GraphicsPath bp;
                     addRoundedRectPath(bp, iconX + i * 5.0f, centerY - bh / 2.0f, 3.0f, bh, 1.5f);
@@ -254,7 +285,7 @@ private:
                 g.FillEllipse(&dotBr, iconX + 5.0f, centerY - 5.0f, 10.0f, 10.0f);
             }
 
-            const bool showCancel = (isCapturing || state_ == "preparing" || state_ == "polishing" || state_ == "transcribing");
+            const bool showCancel = isCapturing || state_ == "preparing" || processing;
             const float rightPad = showCancel ? 38.0f : 16.0f;
             Gdiplus::Font tf(L"Microsoft YaHei UI", 13.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
             Gdiplus::SolidBrush txtBr(Gdiplus::Color(255, 242, 246, 255));
@@ -284,17 +315,7 @@ private:
             } else {
                 cancelRect_ = {0, 0, 0, 0};
             }
-        }
-
-        POINT ptSrc{0, 0};
-        SIZE sz{kStageW, kStageH};
-        BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-        UpdateLayeredWindow(hwnd_, screenDc, nullptr, &sz, memDc, &ptSrc, 0, &bf, ULW_ALPHA);
-
-        SelectObject(memDc, oldBmp);
-        DeleteObject(hBmp);
-        DeleteDC(memDc);
-        ReleaseDC(nullptr, screenDc);
+        });
     }
 
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -357,22 +378,10 @@ private:
 // 2. Streaming Dynamic Island Markdown Result Card (for Read-Only Selection actions).
 class ResultCardWindow {
 public:
-    std::function<void(std::string)> onCopy;
+    std::function<bool(const std::string &)> onCopy;
 
     void create(HINSTANCE hInst) {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = wndProc;
-        wc.hInstance = hInst;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.lpszClassName = L"DshSayloWinCard";
-        RegisterClassExW(&wc);
-
-        hwnd_ = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            wc.lpszClassName, L"DSH-Saylo Result", WS_POPUP,
-            0, 0, kCardW, 200, nullptr, nullptr, hInst, this
-        );
+        hwnd_ = createOverlay(hInst, L"DshSayloWinCard", wndProc, this, 0);
     }
 
     void destroy() {
@@ -381,42 +390,80 @@ public:
 
     bool isVisible() const { return visible_; }
     void hide() {
+        if (!captureId_.empty()) dismissedCaptureId_ = captureId_;
         visible_ = false;
         if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
     }
 
-    void showResult(const std::string &title, const std::string &markdown, bool streaming) {
+    void beginCapture() {
+        hide();
+        captureId_.clear();
+        scroll_ = 0;
+    }
+
+    // Keep ownership of a dismissed stream until its terminal event, but do
+    // not let its late deltas bind to a different submission.
+    bool matchesCapture(const std::string &id) {
+        if (id.empty()) return false;
+        if (captureId_.empty() && id != dismissedCaptureId_) captureId_ = id;
+        return captureId_ == id;
+    }
+
+    bool showResult(const std::string &title, const std::string &markdown, bool streaming) {
+        if (captureId_ == dismissedCaptureId_) return false;
         title_ = title;
         rawText_ = markdown;
         streaming_ = streaming;
         copiedFlash_ = false;
         lines_ = formatMarkdownLines(markdown);
-        cardH_ = std::clamp(74 + static_cast<int>(lines_.size()) * 22, 136, 480);
-
-        POINT pt{};
-        GetCursorPos(&pt);
-        HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        GetMonitorInfoW(mon, &mi);
-        const int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - kCardW) / 2;
-        const int y = mi.rcWork.top + 18;
-        SetWindowPos(hwnd_, HWND_TOPMOST, x, y, kCardW, cardH_, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        layoutBody();
+        positionOverlay(hwnd_, kCardW, cardH_, 18);
         paintLayered();
         if (!visible_) {
             visible_ = true;
             ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
         }
+        return true;
     }
 
 private:
     static constexpr int kCardW = 560;
+    static constexpr int kBodyTop = 48;
+    static constexpr int kBodyWidth = kCardW - 40;
+    static constexpr int kBodyBottom = 16;
     struct StyledLine {
         std::wstring text;
         bool heading = false;
         bool code = false;
         bool quote = false;
+        int height = 0;
     };
+
+    struct BodyFonts {
+        Gdiplus::Font body{L"Microsoft YaHei UI", 13.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel};
+        Gdiplus::Font head{L"Microsoft YaHei UI", 14.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel};
+        Gdiplus::Font code{L"Consolas", 12.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel};
+        const Gdiplus::Font &forLine(const StyledLine &line) const {
+            return line.heading ? head : line.code ? code : body;
+        }
+    };
+
+    int viewportHeight() const { return cardH_ - kBodyTop - kBodyBottom; }
+    float maxScroll() const { return static_cast<float>(std::max(0, contentH_ - viewportHeight())); }
+
+    void layoutBody() {
+        Gdiplus::Bitmap bmp(1, 1, PixelFormat32bppPARGB);
+        Gdiplus::Graphics g(&bmp);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        BodyFonts fonts;
+        contentH_ = 0;
+        for (auto &line : lines_) {
+            line.height = std::max(22, wrappedHeight(g, line.text, fonts.forLine(line), kBodyWidth) + 3);
+            contentH_ += line.height;
+        }
+        cardH_ = std::clamp(kBodyTop + contentH_ + kBodyBottom, 136, 480);
+        scroll_ = std::min(scroll_, maxScroll());
+    }
 
     static std::string stripInlineMd(const std::string &in) {
         std::string out;
@@ -433,7 +480,7 @@ private:
         std::vector<StyledLine> res;
         bool inCode = false;
         size_t pos = 0;
-        while (pos <= md.size() && res.size() < 22) {
+        while (pos <= md.size()) {
             size_t nl = md.find('\n', pos);
             std::string line = (nl == std::string::npos) ? md.substr(pos) : md.substr(pos, nl - pos);
             if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -465,26 +512,7 @@ private:
     }
 
     void paintLayered() {
-        if (!hwnd_) return;
-        HDC screenDc = GetDC(nullptr);
-        HDC memDc = CreateCompatibleDC(screenDc);
-        BITMAPINFO bmi{};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = kCardW;
-        bmi.bmiHeader.biHeight = -cardH_;
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-        void *bits = nullptr;
-        HBITMAP hBmp = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        HGDIOBJ oldBmp = SelectObject(memDc, hBmp);
-
-        {
-            Gdiplus::Graphics g(memDc);
-            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-            g.Clear(Gdiplus::Color(0, 0, 0, 0));
-
+        paintOverlay(hwnd_, kCardW, cardH_, [this](Gdiplus::Graphics &g) {
             Gdiplus::GraphicsPath bgPath;
             addRoundedRectPath(bgPath, 2, 2, static_cast<float>(kCardW - 4), static_cast<float>(cardH_ - 4), 18.0f);
             Gdiplus::SolidBrush bgBr(Gdiplus::Color(244, 14, 17, 24));
@@ -525,33 +553,32 @@ private:
             Gdiplus::SolidBrush clTxt(Gdiplus::Color(255, 203, 213, 225));
             g.DrawString(L"×", -1, &hf, Gdiplus::RectF(static_cast<float>(closeBtn_.left), static_cast<float>(closeBtn_.top), 24, 24), &csf, &clTxt);
 
-            // Body lines
-            Gdiplus::Font bodyF(L"Microsoft YaHei UI", 13.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
-            Gdiplus::Font headF(L"Microsoft YaHei UI", 14.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-            Gdiplus::Font codeF(L"Consolas", 12.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+            BodyFonts fonts;
             Gdiplus::SolidBrush bodyBr(Gdiplus::Color(255, 241, 245, 249));
             Gdiplus::SolidBrush headBr(Gdiplus::Color(255, 153, 246, 228));
             Gdiplus::SolidBrush codeBr(Gdiplus::Color(255, 125, 211, 252));
             Gdiplus::SolidBrush quoteBr(Gdiplus::Color(255, 203, 213, 225));
 
-            float y = 48.0f;
+            const float viewport = static_cast<float>(viewportHeight());
+            g.SetClip(Gdiplus::RectF(18, kBodyTop, kBodyWidth, viewport));
+            float y = kBodyTop - scroll_;
             for (const auto &line : lines_) {
-                if (y > cardH_ - 26) break;
-                const Gdiplus::Font &f = line.heading ? headF : line.code ? codeF : bodyF;
-                const Gdiplus::SolidBrush &br = line.heading ? headBr : line.code ? codeBr : line.quote ? quoteBr : bodyBr;
-                g.DrawString(line.text.c_str(), -1, &f, Gdiplus::RectF(18, y, kCardW - 36, 22), &sf, &br);
-                y += 22.0f;
+                if (y >= kBodyTop + viewport) break;
+                if (y + line.height > kBodyTop) {
+                    const auto &brush = line.heading ? headBr : line.code ? codeBr : line.quote ? quoteBr : bodyBr;
+                    g.DrawString(line.text.c_str(), -1, &fonts.forLine(line),
+                                 Gdiplus::RectF(18, y, kBodyWidth, static_cast<float>(line.height)), nullptr, &brush);
+                }
+                y += line.height;
             }
-        }
-
-        POINT ptSrc{0, 0};
-        SIZE sz{kCardW, cardH_};
-        BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-        UpdateLayeredWindow(hwnd_, screenDc, nullptr, &sz, memDc, &ptSrc, 0, &bf, ULW_ALPHA);
-        SelectObject(memDc, oldBmp);
-        DeleteObject(hBmp);
-        DeleteDC(memDc);
-        ReleaseDC(nullptr, screenDc);
+            g.ResetClip();
+            if (maxScroll() > 0) {
+                const float h = std::max(20.0f, viewport * viewport / contentH_);
+                const float top = kBodyTop + (viewport - h) * scroll_ / maxScroll();
+                Gdiplus::SolidBrush thumb(Gdiplus::Color(120, 203, 213, 225));
+                g.FillRectangle(&thumb, kCardW - 11.0f, top, 3.0f, h);
+            }
+        });
     }
 
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -566,12 +593,16 @@ private:
             POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
             if (PtInRect(&self->closeBtn_, pt)) { self->hide(); return 0; }
             if (PtInRect(&self->copyBtn_, pt)) {
-                if (self->onCopy) self->onCopy(self->rawText_);
-                self->copiedFlash_ = true;
+                self->copiedFlash_ = self->onCopy(self->rawText_);
                 self->paintLayered();
                 return 0;
             }
-        } else if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
+        } else if (msg == WM_MOUSEWHEEL) {
+            const float delta = static_cast<short>(HIWORD(wp)) * 66.0f / WHEEL_DELTA;
+            self->scroll_ = std::clamp(self->scroll_ - delta, 0.0f, self->maxScroll());
+            self->paintLayered();
+            return 0;
+        } else if (msg == WM_CLOSE || (msg == WM_KEYDOWN && wp == VK_ESCAPE)) {
             self->hide();
             return 0;
         }
@@ -583,6 +614,10 @@ private:
     bool streaming_ = false;
     bool copiedFlash_ = false;
     int cardH_ = 200;
+    int contentH_ = 0;
+    float scroll_ = 0;
+    std::string captureId_;
+    std::string dismissedCaptureId_;
     std::string title_;
     std::string rawText_;
     std::vector<StyledLine> lines_;
@@ -596,19 +631,7 @@ public:
     std::function<void(std::string)> onPick;
 
     void create(HINSTANCE hInst) {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.lpfnWndProc = wndProc;
-        wc.hInstance = hInst;
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.lpszClassName = L"DshSayloWinHistory";
-        RegisterClassExW(&wc);
-
-        hwnd_ = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            wc.lpszClassName, L"DSH-Saylo History", WS_POPUP,
-            0, 0, kW, 120, nullptr, nullptr, hInst, this
-        );
+        hwnd_ = createOverlay(hInst, L"DshSayloWinHistory", wndProc, this);
     }
 
     void destroy() {
@@ -632,15 +655,7 @@ public:
         selected_ = 0;
         const int rows = std::max(1, static_cast<int>(items_.size()));
         h_ = std::clamp(48 + rows * 34, 100, 380);
-        POINT pt{};
-        GetCursorPos(&pt);
-        HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        GetMonitorInfoW(mon, &mi);
-        const int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - kW) / 2;
-        const int y = mi.rcWork.top + 64;
-        SetWindowPos(hwnd_, HWND_TOPMOST, x, y, kW, h_, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        positionOverlay(hwnd_, kW, h_, 64);
         visible_ = true;
         paintLayered();
         ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
@@ -681,26 +696,7 @@ private:
     static constexpr int kW = 440;
 
     void paintLayered() {
-        if (!hwnd_) return;
-        HDC screenDc = GetDC(nullptr);
-        HDC memDc = CreateCompatibleDC(screenDc);
-        BITMAPINFO bmi{};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = kW;
-        bmi.bmiHeader.biHeight = -h_;
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-        void *bits = nullptr;
-        HBITMAP hBmp = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        HGDIOBJ oldBmp = SelectObject(memDc, hBmp);
-
-        {
-            Gdiplus::Graphics g(memDc);
-            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-            g.Clear(Gdiplus::Color(0, 0, 0, 0));
-
+        paintOverlay(hwnd_, kW, h_, [this](Gdiplus::Graphics &g) {
             Gdiplus::GraphicsPath bg;
             addRoundedRectPath(bg, 2, 2, static_cast<float>(kW - 4), static_cast<float>(h_ - 4), 16.0f);
             Gdiplus::SolidBrush bgBr(Gdiplus::Color(246, 15, 18, 26));
@@ -736,16 +732,7 @@ private:
                     g.DrawString(row.c_str(), -1, &rf, Gdiplus::RectF(18, ry, kW - 36, 30), &sf, &txtBr);
                 }
             }
-        }
-
-        POINT ptSrc{0, 0};
-        SIZE sz{kW, h_};
-        BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-        UpdateLayeredWindow(hwnd_, screenDc, nullptr, &sz, memDc, &ptSrc, 0, &bf, ULW_ALPHA);
-        SelectObject(memDc, oldBmp);
-        DeleteObject(hBmp);
-        DeleteDC(memDc);
-        ReleaseDC(nullptr, screenDc);
+        });
     }
 
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -777,6 +764,146 @@ private:
     int h_ = 120;
     int selected_ = 0;
     std::vector<std::string> items_;
+};
+
+// 4. Non-activating approval card below the recording pill.
+class ApprovalCardWindow {
+public:
+    std::function<void(const std::string &, const std::string &)> onAction;
+
+    void create(HINSTANCE instance) {
+        hwnd_ = createOverlay(instance, L"DshSayloWinApproval", wndProc, this);
+    }
+
+    void destroy() {
+        if (hwnd_) { DestroyWindow(hwnd_); hwnd_ = nullptr; }
+    }
+
+    const std::string &activeRequestId() const { return requestId_; }
+
+    void setApproval(const JsonVal &approval) {
+        KillTimer(hwnd_, kFeedbackTimer);
+        feedback_.clear();
+        options_.clear();
+        answered_ = false;
+        requestId_ = approval.str("id", approval.str("requestId"));
+        title_ = utf8ToWide(approval.str("title", "等待授权"));
+        detail_ = utf8ToWide(approval.str("detail", approval.str("summary")));
+        for (const auto &option : approval.get("options").arr) {
+            const auto id = option.str("id");
+            options_.push_back({id, utf8ToWide(option.str("label", id)), option.str("role") == "allow"});
+        }
+        present();
+    }
+
+    void setFeedback(const std::string &requestId, const std::string &message) {
+        if (requestId != requestId_ || message.empty()) return;
+        feedback_ = utf8ToWide(message);
+        present();
+        SetTimer(hwnd_, kFeedbackTimer, 3000, nullptr);
+    }
+
+private:
+    static constexpr int kWidth = 420;
+    static constexpr int kContentWidth = kWidth - 36;
+    static constexpr UINT_PTR kFeedbackTimer = 1;
+    struct Option {
+        std::string id;
+        std::wstring label;
+        bool allow;
+        RECT bounds{};
+    };
+
+    void present() {
+        if (requestId_.empty() && feedback_.empty()) {
+            ShowWindow(hwnd_, SW_HIDE);
+            return;
+        }
+        Gdiplus::Bitmap bmp(1, 1, PixelFormat32bppPARGB);
+        Gdiplus::Graphics metrics(&bmp);
+        metrics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        Gdiplus::Font heading(L"Microsoft YaHei UI", 13.5f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::Font body(L"Microsoft YaHei UI", 12.5f, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        const int titleH = requestId_.empty() ? 0 : wrappedHeight(metrics, title_, heading, kContentWidth);
+        const int detailH = requestId_.empty() ? 0 : wrappedHeight(metrics, detail_, body, kContentWidth);
+        const int feedbackH = wrappedHeight(metrics, feedback_, body, kContentWidth);
+        const int buttonsY = 16 + (titleH ? titleH + 8 : 0) + (detailH ? detailH + 8 : 0) + (feedbackH ? feedbackH + 8 : 0);
+        const int height = buttonsY + (options_.empty() ? 8 : 46);
+        positionOverlay(hwnd_, kWidth, height, 68);
+        paintOverlay(hwnd_, kWidth, height, [&](Gdiplus::Graphics &g) {
+            Gdiplus::GraphicsPath bg;
+            addRoundedRectPath(bg, 2, 2, kWidth - 4, static_cast<float>(height - 4), 15);
+            Gdiplus::SolidBrush fill(Gdiplus::Color(246, 26, 22, 24));
+            Gdiplus::Pen rim(Gdiplus::Color(172, 255, 171, 71), 1.4f);
+            g.FillPath(&fill, &bg);
+            g.DrawPath(&rim, &bg);
+            float y = 16;
+            auto draw = [&](const std::wstring &text, const Gdiplus::Font &font, int h, Gdiplus::Color color) {
+                if (!h) return;
+                Gdiplus::SolidBrush ink(color);
+                g.DrawString(text.c_str(), -1, &font, Gdiplus::RectF(18, y, kContentWidth, h + 2.0f), nullptr, &ink);
+                y += h + 8;
+            };
+            draw(title_, heading, titleH, Gdiplus::Color(255, 255, 246, 232));
+            draw(detail_, body, detailH, Gdiplus::Color(255, 213, 216, 226));
+            draw(feedback_, body, feedbackH, Gdiplus::Color(255, 183, 245, 240));
+
+            Gdiplus::StringFormat center;
+            center.SetAlignment(Gdiplus::StringAlignmentCenter);
+            center.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            const int count = static_cast<int>(options_.size());
+            for (int i = 0; i < count; ++i) {
+                auto &option = options_[i];
+                const int left = 18 + i * (kContentWidth + 8) / count;
+                const int right = 18 + (i + 1) * (kContentWidth + 8) / count - 8;
+                option.bounds = {left, buttonsY, right, buttonsY + 30};
+                Gdiplus::GraphicsPath button;
+                addRoundedRectPath(button, left, buttonsY, right - left, 30, 9);
+                Gdiplus::SolidBrush bgBrush(option.allow ? Gdiplus::Color(answered_ ? 110 : 230, 102, 212, 207)
+                                                        : Gdiplus::Color(32, 255, 255, 255));
+                Gdiplus::SolidBrush label(option.allow ? Gdiplus::Color(255, 8, 32, 30)
+                                                      : Gdiplus::Color(answered_ ? 110 : 240, 255, 255, 255));
+                g.FillPath(&bgBrush, &button);
+                g.DrawString(option.label.c_str(), -1, &body, Gdiplus::RectF(left, buttonsY, right - left, 30), &center, &label);
+            }
+        });
+        ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+    }
+
+    static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        auto *self = reinterpret_cast<ApprovalCardWindow *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (msg == WM_NCCREATE) {
+            auto *cs = reinterpret_cast<CREATESTRUCTW *>(lp);
+            self = static_cast<ApprovalCardWindow *>(cs->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        }
+        if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+        if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+        if (msg == WM_TIMER && wp == kFeedbackTimer) {
+            KillTimer(hwnd, wp);
+            self->feedback_.clear();
+            self->present();
+            return 0;
+        }
+        if (msg == WM_LBUTTONDOWN && !self->answered_) {
+            POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+            for (const auto &option : self->options_) {
+                if (!PtInRect(&option.bounds, pt)) continue;
+                self->answered_ = true;
+                self->onAction(self->requestId_, option.id);
+                self->present();
+                break;
+            }
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    HWND hwnd_ = nullptr;
+    std::string requestId_;
+    std::wstring title_, detail_, feedback_;
+    std::vector<Option> options_;
+    bool answered_ = false;
 };
 
 } // namespace saylo

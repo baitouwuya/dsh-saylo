@@ -15,7 +15,7 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::{env, process};
 use stream::Stream;
-use voiceprint::Voiceprint;
+use voiceprint::{ProfileGeneration, Voiceprint};
 
 #[derive(Deserialize)]
 #[serde(
@@ -26,11 +26,13 @@ use voiceprint::Voiceprint;
 enum Command {
     Ping,
     Quit,
+    #[serde(alias = "status")]
     VoiceprintStatus,
     EnrollVoiceprint {
         wav_base64: String,
     },
     ClearVoiceprint,
+    #[serde(alias = "filter")]
     PreprocessAudio {
         wav_base64: String,
         #[serde(flatten)]
@@ -61,6 +63,7 @@ enum Command {
 struct Engine<'a> {
     models: Models<'a>,
     path: PathBuf,
+    profile_generation: ProfileGeneration,
     stream: Option<Stream>,
 }
 
@@ -76,23 +79,29 @@ impl Engine<'_> {
             }
             Command::ClearVoiceprint => {
                 Voiceprint::clear(path)?;
+                self.profile_generation.advance();
                 Ok(filter::status(models, None))
             }
             Command::EnrollVoiceprint { wav_base64 } => {
-                filter::enroll(models, path, audio::wav(&wav_base64)?)
+                let result = filter::enroll(models, path, audio::wav(&wav_base64)?)?;
+                self.profile_generation.advance();
+                Ok(result)
             }
             Command::PreprocessAudio {
                 wav_base64,
-                options,
-            } => filter::preprocess(models, path, options, audio::wav(&wav_base64)?),
+                mut options,
+            } => {
+                options.profile_generation = self.profile_generation.clone();
+                filter::preprocess(models, path, options, audio::wav(&wav_base64)?)
+            }
             Command::StreamStart {
                 stream_id,
-                options,
+                mut options,
                 auto_stop_on_pause,
                 pause_stop_ms,
             } => {
                 ensure!(!stream_id.trim().is_empty(), "Missing streamId");
-                // Like the ASR worker, a new turn supersedes the previous turn.
+                options.profile_generation = self.profile_generation.clone();
                 let stream = Stream::start(
                     models,
                     path,
@@ -156,6 +165,7 @@ fn main() -> Result<()> {
     let mut engine = Engine {
         models: Models::load(api.as_ref(), &dir),
         path,
+        profile_generation: ProfileGeneration::default(),
         stream: None,
     };
     let mut output = io::BufWriter::new(io::stdout().lock());
@@ -196,4 +206,62 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_without_an_initialized_library_are_not_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["gtcrn_simple.onnx", "silero_vad.onnx", voiceprint::MODEL] {
+            std::fs::write(dir.path().join(file), b"not a model").unwrap();
+        }
+        let mut engine = Engine {
+            models: Models::load(None, dir.path()),
+            path: dir.path().join("vp.json"),
+            profile_generation: ProfileGeneration::default(),
+            stream: None,
+        };
+        let command = |value| serde_json::from_value::<Command>(value).unwrap();
+        let status = engine.handle(command(json!({"cmd": "status"}))).unwrap();
+        assert_eq!(status, engine.handle(Command::VoiceprintStatus).unwrap());
+        assert_eq!(status["missingModels"], json!([]));
+        for key in [
+            "sherpaInstalled",
+            "ready",
+            "denoiserReady",
+            "denoiseReady",
+            "vadReady",
+            "speakerReady",
+            "noiseFilterReady",
+            "voiceprintReady",
+        ] {
+            assert_eq!(status[key], false, "{key}");
+        }
+        let old = engine.profile_generation.clone();
+        engine.handle(Command::ClearVoiceprint).unwrap();
+        assert!(!old.is_current());
+
+        let samples = vec![0.1; 8000];
+        let offline = engine
+            .handle(command(json!({
+                "cmd": "filter", "wavBase64": audio::wav_base64(&samples).unwrap(),
+            })))
+            .unwrap();
+        engine
+            .handle(command(json!({"cmd": "stream_start", "streamId": "a"})))
+            .unwrap();
+        let stream = engine
+            .handle(command(json!({
+                "cmd": "stream_finish", "streamId": "a", "pcmBase64": audio::pcm_base64(&samples),
+            })))
+            .unwrap();
+        for summary in [offline, stream] {
+            assert_eq!(summary["allSegmentsKept"], true);
+            assert_eq!(summary["keptSpeechSeconds"], 0.5);
+            assert_eq!(summary["rejectedSpeechSeconds"], 0.0);
+        }
+    }
 }

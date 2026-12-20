@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { ChildProcess } from 'node:child_process'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createImeMemory } from '../lib/ime-memory.js'
@@ -9,6 +10,7 @@ import {
   parseRimeText,
   parseLibimeText,
   parsePlainWordlist,
+  createImeSync,
   scanLocalImeLexicons,
   exportSayloLexicon,
 } from '../lib/ime-sync.js'
@@ -58,7 +60,7 @@ test('parseLibimeText and parsePlainWordlist extract clean terms', () => {
   assert.deepEqual(plain.map(x => x.term).sort(), ['DSH-Saylo', '万象拼音'])
 })
 
-test('scanLocalImeLexicons reads Rime sync folder and merges cleanly with imeMemory without polluting persisted JSON', () => {
+test('scanLocalImeLexicons reads Rime sync folder and merges cleanly with imeMemory without polluting persisted JSON', async () => {
   const root = mkdtempSync(join(tmpdir(), 'saylo-ime-sync-'))
   try {
     const syncSub = join(root, 'rime', 'sync', 'device-1')
@@ -70,7 +72,7 @@ test('scanLocalImeLexicons reads Rime sync folder and merges cleanly with imeMem
     ].join('\n'))
     writeFileSync(join(syncSub, 'stats.userdb.txt'), 'foo \t忽略统计\tc=99 d=99 t=100\n')
 
-    const scanned = scanLocalImeLexicons({ customPath: join(root, 'rime'), rimeDictMgr: null, libimeHistory: null, libimePinyinDict: null })
+    const scanned = await scanLocalImeLexicons({ customPath: join(root, 'rime'), rimeDictMgr: null, libimeHistory: null, libimePinyinDict: null })
     assert.deepEqual(scanned.sources, ['Rime (wanxiang)'])
     assert.deepEqual(scanned.terms.map(t => t.term), ['充电宝', '万象拼音'])
 
@@ -95,7 +97,7 @@ test('scanLocalImeLexicons reads Rime sync folder and merges cleanly with imeMem
     assert.equal(mem.contextFor({ appName: 'Notes' }).personalTerms.includes('充电宝'), false)
 
     // Export shared lexicon file for bidirectional reuse
-    const exp = exportSayloLexicon(mem.voiceLearnedTerms(), join(root, 'saylo-lexicon.txt'))
+    const exp = await exportSayloLexicon(mem.voiceLearnedTerms(), join(root, 'saylo-lexicon.txt'))
     assert.ok(exp)
     assert.match(readFileSync(exp, 'utf8'), /DeepSeek\t\t5/)
   } finally {
@@ -136,4 +138,78 @@ test('per-utterance phonetic & fuzzy recall pulls rare homophones from 500+ term
   assert.ok(polishCtx.personalTerms.includes('OpenLess'), `Expected English fuzzy recall of OpenLess, got: ${polishCtx.personalTerms}`)
   assert.ok(polishCtx.personalTerms.includes('DeepSeek'), 'Expected pinned anchor DeepSeek to remain included')
   assert.ok(elapsedMs < 50, `Recall should be sub-millisecond, took ${elapsedMs.toFixed(2)}ms`)
+})
+
+test('Fcitx history, dictionary and Rime keep the strongest weight and an independent reading', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'saylo-fcitx-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const db = join(root, 'pinyin.userdb')
+  mkdirSync(db)
+  writeFileSync(join(db, 'LOCK'), 'live')
+  writeFileSync(join(db, 'data'), '声落\t\t20\n')
+  const commands = []
+  t.mock.method(ChildProcess.prototype, 'spawn', function ({ file, args, cwd }) {
+    commands.push(file)
+    setImmediate(() => {
+      let input = args.at(-2)
+      if (file === 'rime') {
+        const copy = join(cwd, `${input}.userdb`)
+        assert.equal(existsSync(join(copy, 'LOCK')), false)
+        input = join(copy, 'data')
+      }
+      writeFileSync(args.at(-1), readFileSync(input))
+      this.emit('close', 0, null)
+    })
+  })
+  writeFileSync(join(root, 'user.history'), '仓库\tX\n仓库\tX\n电风扇\tX\n电风扇\tX\n充电宝\tX\n充电宝\tX\n')
+  writeFileSync(join(root, 'user.dict'), "仓库 cang'ku 0.01\n电风扇 dian'feng'shan 0.01\n")
+  writeFileSync(join(root, 'custom_phrase.txt'), '仓库\t\t30\n充电宝\tchong dian bao\t1\n声落\tsheng luo\t2\n')
+  const scanned = await scanLocalImeLexicons({ customPath: root, rimeDictMgr: 'rime', libimeHistory: 'history', libimePinyinDict: 'dict' })
+  assert.deepEqual(commands, ['rime', 'history', 'dict'])
+  assert.equal(readFileSync(join(db, 'LOCK'), 'utf8'), 'live')
+  assert.deepEqual(scanned.terms, [
+    { term: '仓库', weight: 30, reading: 'cang ku' },
+    { term: '声落', weight: 20, reading: 'sheng luo' },
+    { term: '电风扇', weight: 3, reading: 'dian feng shan' },
+    { term: '充电宝', weight: 2, reading: 'chong dian bao' },
+  ])
+})
+
+test('syncNow yields before importing, shares pending work, and awaits the shared export', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'saylo-async-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const imeLexiconPath = join(root, 'terms.txt'), exportPath = join(root, 'shared.txt')
+  writeFileSync(imeLexiconPath, '仓库\t3\n')
+  const imports = []
+  const sync = createImeSync({}, () => ({ imeLexiconPath }), {
+    syncExternalTerms: entries => imports.push(entries),
+    voiceLearnedTerms: () => [{ term: 'Qwen', count: 5 }],
+  }, { exportPath })
+  const pending = sync.syncNow(), concurrent = sync.syncNow()
+  assert.deepEqual(imports, [])
+  const result = await pending
+  assert.deepEqual(await concurrent, result)
+  assert.equal(result.syncedCount, 1)
+  assert.deepEqual(imports, [[{ term: '仓库', weight: 3 }]])
+  assert.match(readFileSync(exportPath, 'utf8'), /Qwen\t\t5/)
+  sync.dispose()
+})
+
+test('pending IME imports cannot restore terms after disable or dispose', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'saylo-disable-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const settings = { imeLexiconPath: join(root, 'terms.txt'), imeLexiconSync: true }
+  writeFileSync(settings.imeLexiconPath, '仓库\t3\n')
+  const mem = createImeMemory({ persist: false })
+  const sync = createImeSync({}, () => settings, mem)
+  const pending = sync.syncNow()
+  settings.imeLexiconSync = false
+  sync.syncSchedule()
+  await pending
+  assert.equal(mem.snapshot().syncedTermCount, 0)
+  settings.imeLexiconSync = true
+  const last = sync.syncNow()
+  sync.dispose()
+  await last
+  assert.equal(mem.snapshot().syncedTermCount, 0)
 })

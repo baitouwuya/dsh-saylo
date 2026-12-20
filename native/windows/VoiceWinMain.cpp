@@ -6,11 +6,11 @@
 #include "VoiceWinSound.h"
 
 #include <atomic>
-#include <cstdio>
+#include <process.h>
 #include <mutex>
 #include <queue>
 #include <string>
-#include <thread>
+#include <utility>
 #include <vector>
 
 using namespace saylo;
@@ -23,15 +23,17 @@ constexpr UINT WM_SAYLO_AUDIO_LEVEL = WM_APP + 3;
 constexpr UINT WM_SAYLO_AUDIO_ERROR = WM_APP + 4;
 constexpr UINT WM_SAYLO_STDIN_EOF = WM_APP + 5;
 
-constexpr UINT_PTR kTimerHoldThreshold = 201;
-constexpr UINT_PTR kTimerReadyCue = 202;
-constexpr UINT_PTR kTimerFinishTail = 203;
-constexpr UINT_PTR kTimerIdleCooldown = 204;
+constexpr UINT_PTR kTimerIdleCooldown = 4;
+constexpr UINT_PTR kTimerHoldThreshold = 1;
+constexpr UINT_PTR kTimerReadyCue = 2;
+constexpr UINT_PTR kTimerFinishTail = 3;
+constexpr UINT kHoldMs = 350;
 
 struct Settings {
     bool enabled = true;
     bool floatingWidget = true;
     bool soundCues = true;
+    bool hardwareAec = true;
     bool holdDirective = true;
     bool cancelEmptyDirective = true;
     bool voiceApproval = true;
@@ -45,6 +47,10 @@ struct Settings {
 };
 
 class VoiceWinBridge {
+    enum class Session { Idle, Recording, DrainingTail, Submitting };
+    enum class Binding { Primary, Secondary };
+    enum class Directive { None, Pending, Recording, Selection };
+
 public:
     static VoiceWinBridge *instance;
 
@@ -62,92 +68,102 @@ public:
         pill_.create(hInst);
         resultCard_.create(hInst);
         historyPicker_.create(hInst);
+        approvalCard_.create(hInst);
 
         pill_.onCancelClicked = [this]() { cancelActive(true); };
-        resultCard_.onCopy = [](std::string text) { WinClipboardAndContext::copyToClipboard(text, false); };
-        historyPicker_.onPick = [this](std::string text) {
-            const std::string mode = WinClipboardAndContext::pasteText(text, activeContext_.appName);
-            sound_.play(SoundCues::Cue::Done);
-            pill_.setState(mode == "clipboard" ? "copied" : "pasted");
+        resultCard_.onCopy = [this](const std::string &text) {
+            return WinClipboardAndContext::copyToClipboard(msgHwnd_, text);
+        };
+        historyPicker_.onPick = [this](const std::string &text) {
+            const auto result = WinClipboardAndContext::pasteText(msgHwnd_, text, historyContext_, historyContext_.pid);
+            sound_.play(result.ok ? SoundCues::Cue::Done : SoundCues::Cue::Error);
+            if (!result.ok) pill_.setState("error", result.error);
+            else pill_.setState(result.mode == "clipboard" ? "copied" : "pasted");
+        };
+        approvalCard_.onAction = [](const std::string &requestId, const std::string &optionId) {
+            emitRawJsonLine("{\"type\":\"approval_action\",\"requestId\":" + jsonEscape(requestId)
+                            + ",\"optionId\":" + jsonEscape(optionId) + "}");
         };
 
         capture_.onAudioLevel = [this](float lvl) {
-            if (msgHwnd_) PostMessageW(msgHwnd_, WM_SAYLO_AUDIO_LEVEL, static_cast<WPARAM>(lvl * 1000.0f), 0);
+            PostMessageW(msgHwnd_, WM_SAYLO_AUDIO_LEVEL, static_cast<WPARAM>(lvl * 1000.0f), 0);
         };
-        capture_.onAudioChunk = [this](std::vector<uint8_t> pcm) {
+        capture_.onChunksReady = [this]() { PostMessageW(msgHwnd_, WM_SAYLO_AUDIO_CHUNK, 0, 0); };
+        capture_.onCaptureError = [this](UINT_PTR stream, std::string err) {
             {
-                std::lock_guard<std::mutex> lock(queueMu_);
-                chunkQueue_.push(std::move(pcm));
+                std::lock_guard lock(queueMu_);
+                errQueue_.emplace(stream, std::move(err));
             }
-            if (msgHwnd_) PostMessageW(msgHwnd_, WM_SAYLO_AUDIO_CHUNK, 0, 0);
-        };
-        capture_.onCaptureError = [this](std::string err) {
-            {
-                std::lock_guard<std::mutex> lock(queueMu_);
-                errQueue_.push(std::move(err));
-            }
-            if (msgHwnd_) PostMessageW(msgHwnd_, WM_SAYLO_AUDIO_ERROR, 0, 0);
+            PostMessageW(msgHwnd_, WM_SAYLO_AUDIO_ERROR, 0, 0);
         };
 
         reparseHotkeys();
         kbHook_ = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardProc, hInst, 0);
         SetTimer(msgHwnd_, kTimerIdleCooldown, 15000, nullptr);
 
-        stdinThread_ = std::thread([this]() { stdinReaderLoop(); });
+        stdinThread_ = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, readStdin, this, 0, nullptr));
+        if (!stdinThread_) return false;
 
-        emitRawJsonLine(
+        return emitRawJsonLine(
             std::string("{\"type\":\"ready\",\"accessibility\":") + (kbHook_ ? "true" : "false")
             + ",\"micStatus\":\"authorized\",\"pid\":" + std::to_string(GetCurrentProcessId()) + "}"
         );
-        return true;
     }
 
-    void shutdown() {
-        if (kbHook_) { UnhookWindowsHookEx(kbHook_); kbHook_ = nullptr; }
-        capture_.cancelRecording();
+    ~VoiceWinBridge() {
+        if (kbHook_) UnhookWindowsHookEx(kbHook_);
+        capture_.stopStream(); // includes smart/always pre-roll, even when idle
+        if (stdinThread_) {
+            stopping_ = true;
+            // _beginthreadex returns a real Win32 thread handle on every toolchain.
+            // Join it, covering the race between the stop check and entering ReadFile.
+            do {
+                CancelSynchronousIo(stdinThread_);
+            } while (WaitForSingleObject(stdinThread_, 10) == WAIT_TIMEOUT);
+            CloseHandle(stdinThread_);
+        }
         pill_.destroy();
         resultCard_.destroy();
         historyPicker_.destroy();
-        if (msgHwnd_) { DestroyWindow(msgHwnd_); msgHwnd_ = nullptr; }
-        // Detach stdin reader since synchronous ReadFile on stdin blocks until parent closes pipe.
-        if (stdinThread_.joinable()) stdinThread_.detach();
+        approvalCard_.destroy();
+        if (msgHwnd_) DestroyWindow(msgHwnd_);
         instance = nullptr;
     }
 
 private:
+    static unsigned __stdcall readStdin(void *arg) {
+        static_cast<VoiceWinBridge *>(arg)->stdinReaderLoop();
+        return 0;
+    }
+
+    void postHostLine(std::string line) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) return;
+        {
+            std::lock_guard lock(queueMu_);
+            hostLines_.push(std::move(line));
+        }
+        PostMessageW(msgHwnd_, WM_SAYLO_HOST_MSG, 0, 0);
+    }
+
     void stdinReaderLoop() {
         HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
-        if (!hIn || hIn == INVALID_HANDLE_VALUE) return;
         std::string buf;
         char tmp[4096];
-        while (true) {
+        while (!stopping_) {
             DWORD n = 0;
-            const BOOL ok = ReadFile(hIn, tmp, sizeof(tmp), &n, nullptr);
-            if (!ok || n == 0) {
-                // Drain any remaining partial line before signalling EOF.
-                if (!buf.empty()) {
-                    {
-                        std::lock_guard<std::mutex> lock(queueMu_);
-                        hostLines_.push(std::move(buf));
-                    }
-                    if (msgHwnd_) PostMessageW(msgHwnd_, WM_SAYLO_HOST_MSG, 0, 0);
+            if (!ReadFile(hIn, tmp, sizeof(tmp), &n, nullptr) || !n) {
+                if (!stopping_) {
+                    postHostLine(std::move(buf));
+                    PostMessageW(msgHwnd_, WM_SAYLO_STDIN_EOF, 0, 0);
                 }
-                if (msgHwnd_) PostMessageW(msgHwnd_, WM_SAYLO_STDIN_EOF, 0, 0);
                 return;
             }
             buf.append(tmp, n);
             size_t nl;
             while ((nl = buf.find('\n')) != std::string::npos) {
-                std::string line = buf.substr(0, nl);
+                postHostLine(buf.substr(0, nl));
                 buf.erase(0, nl + 1);
-                if (!line.empty() && line.back() == '\r') line.pop_back();
-                if (!line.empty()) {
-                    {
-                        std::lock_guard<std::mutex> lock(queueMu_);
-                        hostLines_.push(std::move(line));
-                    }
-                    if (msgHwnd_) PostMessageW(msgHwnd_, WM_SAYLO_HOST_MSG, 0, 0);
-                }
             }
         }
     }
@@ -167,6 +183,7 @@ private:
             settings_.enabled = msg.boolean("enabled", true);
             settings_.floatingWidget = msg.boolean("floatingWidget", true);
             settings_.soundCues = msg.boolean("soundCues", true);
+            settings_.hardwareAec = msg.boolean("hardwareAec", true);
             settings_.holdDirective = msg.boolean("holdDirective", true);
             settings_.cancelEmptyDirective = msg.boolean("cancelEmptyDirective", true);
             settings_.voiceApproval = msg.boolean("voiceApproval", true);
@@ -182,30 +199,21 @@ private:
             sound_.enabled = settings_.soundCues;
             capture_.setWarmMode(settings_.micWarmMode);
             if (!settings_.enabled || !settings_.floatingWidget) pill_.hideIsland();
-            emitRawJsonLine("{\"type\":\"settings_applied\"}");
+            emitRawJsonLine(std::string("{\"type\":\"settings_applied\",\"hardwareAec\":")
+                            + (settings_.hardwareAec ? "true}" : "false}"));
         } else if (type == "status") {
-            const std::string state = msg.str("state");
-            const std::string err = msg.str("error");
-            if (state == "pasted" || state == "copied") sound_.play(SoundCues::Cue::Done);
-            else if (state == "error") sound_.play(SoundCues::Cue::Error);
-            if (settings_.floatingWidget) pill_.setState(state, err);
+            handleStatus(msg);
         } else if (type == "partial_transcript") {
-            pill_.setPartialText(msg.str("text"));
+            if (session_ != Session::Idle) pill_.setPartialText(msg.str("text"));
         } else if (type == "directive_ready") {
-            if (msg.boolean("cancelled", false)) {
-                cancelActive(false);
-                sound_.play(SoundCues::Cue::Cancel);
-            } else {
+            if (session_ == Session::Idle) return;
+            if (msg.boolean("cancelled")) cancelActive(false);
+            else {
                 pill_.setDirective(msg.str("text"));
-                pill_.setState("listening");
+                if (settings_.floatingWidget && session_ == Session::Recording) pill_.setState("listening");
             }
         } else if (type == "island_result") {
-            const std::string title = msg.str("title");
-            const std::string text = msg.str("text");
-            const bool streaming = msg.boolean("streaming", false);
-            pill_.hideIsland();
-            resultCard_.showResult(title, text, streaming);
-            if (!streaming) sound_.play(SoundCues::Cue::Done);
+            handleIslandResult(msg);
         } else if (type == "history_items") {
             const auto &arr = msg.get("items");
             std::vector<std::string> items;
@@ -217,20 +225,68 @@ private:
             }
             historyPicker_.setItems(items);
         } else if (type == "paste_text") {
-            const std::string idJson = serializeJsonValue(msg.get("id"));
-            const std::string mode = WinClipboardAndContext::pasteText(msg.str("text"), activeContext_.appName);
-            emitRawJsonLine("{\"type\":\"paste_result\",\"id\":" + idJson + ",\"ok\":true,\"mode\":" + jsonEscape(mode) + "}");
+            const auto &pid = msg.get("targetPid");
+            const DWORD targetPid = pid.isNum() && pid.n > 0 && pid.n <= MAXDWORD
+                ? static_cast<DWORD>(pid.n) : activeContext_.pid;
+            const auto result = session_ == Session::Submitting
+                ? WinClipboardAndContext::pasteText(msgHwnd_, msg.str("text"), activeContext_, targetPid)
+                : PasteResult{false, "failed", "语音输入已取消"};
+            std::string reply = "{\"type\":\"paste_result\",\"id\":" + serializeJsonValue(msg.get("id"))
+                + ",\"ok\":" + (result.ok ? "true" : "false") + ",\"mode\":" + jsonEscape(result.mode);
+            if (!result.ok) reply += ",\"error\":" + jsonEscape(result.error);
+            emitRawJsonLine(reply + "}");
         } else if (type == "approval") {
-            const auto &ap = msg.get("approval");
-            activeApprovalId_ = ap.isObj() ? ap.str("requestId") : "";
+            approvalCard_.setApproval(msg.get("approval"));
+        } else if (type == "approval_feedback") {
+            approvalCard_.setFeedback(msg.str("requestId"), msg.str("message"));
         } else if (type == "auto_release") {
-            if (activeHold_ && msg.str("holdId") == activeHoldId_) finishActive(false);
+            if (msg.str("holdId") == holdId()) finishActive();
         } else if (type == "stop") {
             cancelActive(false);
         } else if (type == "quit") {
-            capture_.cancelRecording();
+            cancelActive(false, false);
             PostQuitMessage(0);
         }
+    }
+
+    void handleStatus(const JsonVal &msg) {
+        const auto state = msg.str("state");
+        const bool done = state == "pasted" || state == "copied";
+        const bool error = state == "error";
+        if (done || error || state == "idle") {
+            if (session_ == Session::Submitting) {
+                resultCard_.hide();
+                releaseOwnership();
+            } else if (session_ != Session::Idle) {
+                if (!error) return;
+                cancelActive(false, false);
+            }
+            if (done) sound_.play(SoundCues::Cue::Done);
+            if (error) sound_.play(SoundCues::Cue::Error);
+        } else if (session_ == Session::Idle) {
+            return; // a queued processing status must not reopen a cancelled island
+        }
+        if (settings_.floatingWidget) pill_.setState(state, msg.str("error"));
+    }
+
+    void handleIslandResult(const JsonVal &msg) {
+        if (session_ != Session::Submitting || !resultCard_.matchesCapture(msg.str("captureId"))) return;
+        const auto status = msg.str("status");
+        const bool ended = status == "cancelled" || status == "error";
+        const bool streaming = !ended && msg.boolean("streaming", status == "streaming");
+        pill_.hideIsland();
+        if (!streaming) releaseOwnership();
+        if (ended) {
+            resultCard_.hide();
+            return;
+        }
+        const bool shown = resultCard_.showResult(msg.str("title"), msg.str("text"), streaming);
+        if (shown && !streaming) sound_.play(SoundCues::Cue::Done);
+    }
+
+    void toggleHistory() {
+        if (!historyPicker_.isVisible()) historyContext_ = WinClipboardAndContext::captureContext();
+        historyPicker_.toggleShow();
     }
 
     WinModState currentMods() const {
@@ -255,234 +311,225 @@ private:
 
     bool handleKeyEvent(int vk, bool down) {
         updateMod(vk, down);
-        if (!settings_.enabled) return false;
-
-        if (down && historyPicker_.isVisible()) {
-            return historyPicker_.handleHookKey(vk);
-        }
-
-        if (down && vk == VK_ESCAPE) {
-            if (activeHold_) { cancelActive(true); return true; }
-            if (resultCard_.isVisible()) { resultCard_.hide(); return true; }
+        if (!down) {
+            handleKeyUp(vk);
             return false;
         }
+        if (vk == VK_ESCAPE && session_ != Session::Idle) {
+            cancelActive(true);
+            return true;
+        }
+        if (historyPicker_.isVisible()) return historyPicker_.handleHookKey(vk);
+        if (vk == VK_ESCAPE && resultCard_.isVisible()) {
+            resultCard_.hide();
+            return true;
+        }
+        if (!settings_.enabled) return false;
 
-        if (down) {
-            const WinModState mods = currentMods();
-            const bool primaryMatched = primaryHk_.matchesDown(vk, mods);
-            const bool historySharesPrimary = historyHk_.isDoubleTap && historyHk_.sameSingleKey(primaryHk_);
-
-            if (historyHk_.valid() && !historyHk_.isDoubleTap && !historySharesPrimary && historyHk_.matchesDown(vk, mods)) {
-                historyPicker_.toggleShow();
-                return !historyHk_.isModifierOnly;
-            }
-            if (historyHk_.valid() && historyHk_.isDoubleTap && !historySharesPrimary && historyHk_.matchesDown(vk, mods)) {
-                const uint64_t now = GetTickCount64();
-                if (now - lastStandaloneHistoryMs_ < 420) {
-                    lastStandaloneHistoryMs_ = 0;
-                    historyPicker_.toggleShow();
-                    return !historyHk_.isModifierOnly;
-                }
+        const auto mods = currentMods();
+        const bool primary = primaryHk_.matchesDown(vk, mods);
+        const bool sharedHistory = historyHk_.isDoubleTap && historyHk_.sameSingleKey(primaryHk_);
+        const auto now = GetTickCount64();
+        if (!sharedHistory && historyHk_.matchesDown(vk, mods)) {
+            if (historyHk_.isDoubleTap && now - lastStandaloneHistoryMs_ >= 420) {
                 lastStandaloneHistoryMs_ = now;
                 return false;
             }
-
-            if (!primaryMatched && primaryKeyDown_ && activeHold_ && !probingSelection_
-                && primaryHk_.isModifierOnly && !directivePhase_ && !selectionDirectMode_) {
+            lastStandaloneHistoryMs_ = 0;
+            toggleHistory();
+            return !historyHk_.isModifierOnly;
+        }
+        if (!primary && primaryPress_ && owner_ == Binding::Primary && session_ == Session::Recording
+            && primaryHk_.isModifierOnly && directive_ != Directive::Recording && directive_ != Directive::Selection) {
+            cancelActive(true, false);
+            return false;
+        }
+        if (!primary && !secondaryHk_.matchesDown(vk, mods)) return false;
+        const auto binding = primary ? Binding::Primary : Binding::Secondary;
+        const bool intercept = !(primary ? primaryHk_ : secondaryHk_).isModifierOnly;
+        int &press = primary ? primaryPress_ : secondaryPress_;
+        if (press) return intercept;
+        press = vk;
+        if (session_ == Session::Idle) {
+            pressedAtMs_ = now;
+            startCapture(binding);
+        } else if (session_ == Session::Recording && owner_ == binding) {
+            if (primary && sharedHistory && directive_ == Directive::None && now - pressedAtMs_ < 420) {
                 cancelActive(true, false);
-                return false;
-            }
-
-            if (primaryMatched) {
-                if (primaryKeyDown_) return !primaryHk_.isModifierOnly;
-                primaryKeyDown_ = true;
-                const uint64_t now = GetTickCount64();
-                if (historySharesPrimary && activeHold_ && !directivePhase_ && !selectionDirectMode_
-                    && (now - lastPrimaryDownMs_) < 420) {
-                    lastPrimaryDownMs_ = 0;
-                    cancelActive(true, false);
-                    historyPicker_.toggleShow();
-                    return !primaryHk_.isModifierOnly;
-                }
-                lastPrimaryDownMs_ = now;
-
-                if (activeHold_) {
-                    if (activeToggleMode_) finishActive(false);
-                    return !primaryHk_.isModifierOnly;
-                }
-                if (resultCard_.isVisible()) resultCard_.hide();
-
-                const bool isToggle = (settings_.triggerMode == "toggle");
-                startCapture("dictation", settings_.pttHotkey, !isToggle);
-                if (isToggle && settings_.holdDirective) {
-                    SetTimer(msgHwnd_, kTimerHoldThreshold, 350, nullptr);
-                }
-                return !primaryHk_.isModifierOnly;
-            }
-
-            if (secondaryHk_.matchesDown(vk, mods)) {
-                if (secondaryKeyDown_) return !secondaryHk_.isModifierOnly;
-                secondaryKeyDown_ = true;
-                if (activeHold_) {
-                    if (activeToggleMode_) finishActive(false);
-                    return !secondaryHk_.isModifierOnly;
-                }
-                const bool isHold = (settings_.secondaryTriggerMode != "toggle");
-                startCapture(settings_.secondaryAction, settings_.secondaryHotkey, isHold);
-                return !secondaryHk_.isModifierOnly;
-            }
-        } else {
-            if (primaryHk_.valid() && vk == primaryHk_.vk) {
-                primaryKeyDown_ = false;
-                KillTimer(msgHwnd_, kTimerHoldThreshold);
-                if (!activeHold_) return false;
-                if (selectionDirectMode_) { finishActive(true); return false; }
-                if (directivePhase_) {
-                    directivePhase_ = false;
-                    const auto dirPcm = capture_.splitDirective(true);
-                    if (settings_.cancelEmptyDirective && AudioCapture::computeRms(dirPcm) < 0.008) {
-                        cancelActive(true);
-                        return false;
-                    }
-                    emitRawJsonLine(
-                        "{\"type\":\"ptt_directive_audio\",\"sampleRate\":16000,\"pcmBase64\":"
-                        + jsonEscape(base64Encode(dirPcm.data(), dirPcm.size())) + "}"
-                    );
-                    pill_.setState("listening");
-                    return false;
-                }
-                if (!activeToggleMode_) finishActive(false);
-                return false;
-            }
-            if (secondaryHk_.valid() && vk == secondaryHk_.vk) {
-                secondaryKeyDown_ = false;
-                if (activeHold_ && !activeToggleMode_) finishActive(false);
-                return false;
+                toggleHistory();
+            } else if (activeMode_ == "toggle") {
+                finishActive();
             }
         }
-        return false;
+        return intercept;
+    }
+
+    void handleKeyUp(int vk) {
+        Binding binding;
+        if (primaryPress_ == vk) {
+            primaryPress_ = 0;
+            binding = Binding::Primary;
+        } else if (secondaryPress_ == vk) {
+            secondaryPress_ = 0;
+            binding = Binding::Secondary;
+        } else return;
+        if (session_ != Session::Recording || owner_ != binding) return;
+        KillTimer(msgHwnd_, timerId(kTimerHoldThreshold));
+        const bool tap = GetTickCount64() - pressedAtMs_ < kHoldMs;
+        if (directive_ == Directive::Pending) {
+            if (!tap) onPrimaryHoldThreshold();
+            else {
+                directive_ = Directive::None;
+                capture_.setStreamingAllowed(true);
+                drainChunks();
+            }
+        }
+        if (directive_ == Directive::Selection) {
+            finishActive();
+        } else if (directive_ == Directive::Recording) {
+            const auto pcm = capture_.splitDirective();
+            directive_ = Directive::None;
+            if (settings_.cancelEmptyDirective && AudioCapture::computeRms(pcm) < 0.008) {
+                cancelActive(true);
+                return;
+            }
+            emitRawJsonLine(pcmMessage("ptt_directive_audio", pcm) + "}");
+            if (settings_.floatingWidget) pill_.setState("listening");
+        } else if (activeMode_ == "hybrid" && tap) {
+            activeMode_ = "toggle";
+        } else if (activeMode_ != "toggle") {
+            finishActive();
+        }
     }
 
     void onPrimaryHoldThreshold() {
-        KillTimer(msgHwnd_, kTimerHoldThreshold);
-        if (!primaryKeyDown_ || !activeHold_ || !activeToggleMode_) return;
-        const bool shiftHeld = (primaryHk_.vk == VK_LSHIFT || primaryHk_.vk == VK_RSHIFT || primaryHk_.needShift);
-        if (!shiftHeld) {
-            probingSelection_ = true;
-            const std::string sel = WinClipboardAndContext::probeActiveSelection(activeContext_.appName, activeContext_.isSecureField);
-            probingSelection_ = false;
-            if (!sel.empty()) activeContext_.selectedText = sel;
-        }
-        if (!activeContext_.selectedText.empty()) {
-            selectionDirectMode_ = true;
-            directivePhase_ = false;
-            sound_.play(SoundCues::Cue::Directive);
+        if (session_ != Session::Recording || directive_ != Directive::Pending) return;
+        const bool shiftHeld = primaryHk_.vk == VK_LSHIFT || primaryHk_.vk == VK_RSHIFT || primaryHk_.needShift;
+        if (!shiftHeld) WinClipboardAndContext::probeActiveSelection(msgHwnd_, activeContext_);
+        if (activeContext_.selectionTruncated || activeContext_.selectedText.find_first_not_of(" \t\r\n") != std::string::npos) {
+            directive_ = Directive::Selection;
             pill_.setDirective(activeContext_.isEditableText ? "选区改写" : "选区解读");
-            pill_.setState("directive");
         } else {
-            directivePhase_ = true;
-            sound_.play(SoundCues::Cue::Directive);
-            emitRawJsonLine("{\"type\":\"ptt_directive_start\"}");
-            pill_.setState("directive");
+            directive_ = Directive::Recording;
+            emitRawJsonLine(pttMessage("ptt_directive_start") + "}");
+        }
+        sound_.play(SoundCues::Cue::Directive);
+        if (settings_.floatingWidget) pill_.setState("directive");
+    }
+
+    // KillTimer does not remove a WM_TIMER already in the queue. Encode the
+    // owning hold in each timer so an old tail can never submit a new capture.
+    UINT_PTR timerId(UINT_PTR kind) const { return (holdSequence_ << 2) | kind; }
+    std::string holdId() const { return std::to_string(holdSequence_); }
+
+    std::string pttMessage(const std::string &type) const {
+        return "{\"type\":" + jsonEscape(type) + ",\"holdId\":" + jsonEscape(holdId());
+    }
+
+    std::string pcmMessage(const std::string &type, const VoicePCMBuffer::Bytes &pcm) const {
+        return pttMessage(type) + ",\"sampleRate\":16000,\"pcmBase64\":" + jsonEscape(base64Encode(pcm.data(), pcm.size()));
+    }
+
+    void drainChunks() {
+        while (session_ == Session::Recording) {
+            const auto pcm = capture_.drainReadyChunk();
+            if (pcm.empty()) return;
+            auto msg = pcmMessage("ptt_chunk", pcm);
+            if (!chunkContextSent_) msg += ",\"context\":" + activeContext_.toJsonObject();
+            if (!emitRawJsonLine(msg + "}")) return;
+            chunkContextSent_ = true;
         }
     }
 
-    void startCapture(const std::string &intent, const std::string &source, bool holdMode) {
-        activeContext_ = WinClipboardAndContext::captureContext();
-        activeHold_ = true;
-        activeToggleMode_ = !holdMode;
-        directivePhase_ = false;
-        selectionDirectMode_ = false;
+    void startCapture(Binding binding) {
+        const bool secondary = binding == Binding::Secondary;
+        const auto &source = secondary ? settings_.secondaryHotkey : settings_.pttHotkey;
+        const auto requestId = approvalCard_.activeRequestId();
+        owner_ = binding;
+        activeMode_ = secondary ? settings_.secondaryTriggerMode : settings_.triggerMode;
+        const bool pending = !secondary && activeMode_ == "toggle" && settings_.holdDirective && requestId.empty();
+        directive_ = pending ? Directive::Pending : Directive::None;
         chunkContextSent_ = false;
-        lastActivityMs_ = GetTickCount64();
-        char idBuf[64];
-        std::snprintf(idBuf, sizeof(idBuf), "win-%llu", static_cast<unsigned long long>(lastActivityMs_));
-        activeHoldId_ = idBuf;
-
+        ++holdSequence_;
+        session_ = Session::Recording;
+        resultCard_.beginCapture();
         if (settings_.floatingWidget) {
             pill_.setDirective({});
             pill_.setPartialText({});
             pill_.setState("preparing");
         }
-        if (!capture_.startRecording(true)) {
-            activeHold_ = false;
-            pill_.setState("error", "麦克风不可用");
+        if (!capture_.startRecording(requestId.empty(), pending)) {
+            releaseOwnership();
+            if (settings_.floatingWidget) pill_.setState("error", "麦克风不可用");
             return;
         }
-        std::string startMsg = "{\"type\":\"ptt_start\",\"holdId\":" + jsonEscape(activeHoldId_)
-            + ",\"source\":" + jsonEscape(source) + ",\"intent\":" + jsonEscape(intent);
-        if (settings_.voiceApproval && !activeApprovalId_.empty()) {
-            startMsg += ",\"requestId\":" + jsonEscape(activeApprovalId_);
-        }
-        startMsg += "}";
-        emitRawJsonLine(startMsg);
+        if (pending) SetTimer(msgHwnd_, timerId(kTimerHoldThreshold), kHoldMs, nullptr);
+        activeContext_ = WinClipboardAndContext::captureContext();
+        auto start = pttMessage("ptt_start") + ",\"source\":" + jsonEscape(source)
+            + ",\"intent\":" + jsonEscape(secondary ? settings_.secondaryAction : "dictation")
+            + ",\"context\":" + activeContext_.toJsonObject();
+        if (settings_.voiceApproval && !requestId.empty()) start += ",\"requestId\":" + jsonEscape(requestId);
+        if (!emitRawJsonLine(start + "}")) return;
+        drainChunks(); // any complete warm pre-roll chunks, unless classification is pending
 
-        const bool doubleTapSharesPrimary = historyHk_.isDoubleTap && historyHk_.sameSingleKey(primaryHk_) && source == settings_.pttHotkey;
-        if (doubleTapSharesPrimary) SetTimer(msgHwnd_, kTimerReadyCue, 240, nullptr);
-        else sound_.play(SoundCues::Cue::Ready);
-
+        if (!secondary && historyHk_.isDoubleTap && historyHk_.sameSingleKey(primaryHk_)) {
+            SetTimer(msgHwnd_, timerId(kTimerReadyCue), 240, nullptr);
+        } else sound_.play(SoundCues::Cue::Ready);
         if (settings_.floatingWidget) pill_.setState("listening");
     }
 
-    void finishActive(bool selectionDirect) {
-        if (!activeHold_) return;
-        KillTimer(msgHwnd_, kTimerHoldThreshold);
-        KillTimer(msgHwnd_, kTimerReadyCue);
-        const bool wasToggle = activeToggleMode_;
-        pendingFinishSelectionDirect_ = selectionDirect;
-        pendingFinishContext_ = activeContext_;
-        activeHold_ = false;
-        directivePhase_ = false;
-        selectionDirectMode_ = false;
-        lastActivityMs_ = GetTickCount64();
-
-        capture_.beginTail();
-        const UINT tailMs = (wasToggle && !selectionDirect) ? 45 : 145;
-        SetTimer(msgHwnd_, kTimerFinishTail, tailMs, nullptr);
+    void finishActive() {
+        if (session_ != Session::Recording || directive_ == Directive::Recording) return;
+        KillTimer(msgHwnd_, timerId(kTimerHoldThreshold));
+        KillTimer(msgHwnd_, timerId(kTimerReadyCue));
+        capture_.setStreamingAllowed(false);
+        session_ = Session::DrainingTail;
+        const UINT tailMs = activeMode_ == "toggle" && directive_ != Directive::Selection ? 45 : 145;
+        if (!SetTimer(msgHwnd_, timerId(kTimerFinishTail), tailMs, nullptr)) cancelActive(true);
     }
 
-    void completeTailFinish() {
-        KillTimer(msgHwnd_, kTimerFinishTail);
-        const CaptureResult res = capture_.finishRecording();
-        if (res.fullPcm.empty()) {
-            emitRawJsonLine("{\"type\":\"ptt_cancel\"}");
-            pill_.hideIsland();
+    void completeTailFinish(UINT_PTR timer) {
+        if (session_ != Session::DrainingTail || timer != timerId(kTimerFinishTail)) return;
+        KillTimer(msgHwnd_, timer);
+        const auto res = capture_.finishRecording();
+        lastActivityMs_ = GetTickCount64();
+        session_ = Session::Submitting;
+        const bool selectionDirect = directive_ == Directive::Selection;
+        if (res.fullPcm.empty() || (selectionDirect && settings_.cancelEmptyDirective && AudioCapture::computeRms(res.fullPcm) < 0.008)) {
+            cancelActive(true, !res.fullPcm.empty());
             return;
         }
-        if (pendingFinishSelectionDirect_ && settings_.cancelEmptyDirective && AudioCapture::computeRms(res.fullPcm) < 0.008) {
-            emitRawJsonLine("{\"type\":\"ptt_cancel\"}");
-            sound_.play(SoundCues::Cue::Cancel);
-            pill_.hideIsland();
-            return;
-        }
-        std::string msg = "{\"type\":\"ptt_audio\",\"sampleRate\":16000,\"pcmBase64\":"
-            + jsonEscape(base64Encode(res.fullPcm.data(), res.fullPcm.size()));
+        auto msg = pcmMessage("ptt_audio", res.fullPcm);
         if (!res.tailPcm.empty()) {
             msg += ",\"tailPcmBase64\":" + jsonEscape(base64Encode(res.tailPcm.data(), res.tailPcm.size()));
         }
         msg += ",\"durationMs\":" + std::to_string(res.durationMs);
-        if (pendingFinishSelectionDirect_) msg += ",\"selectionDirect\":true";
-        msg += ",\"context\":" + pendingFinishContext_.toJsonObject() + "}";
+        if (selectionDirect) msg += ",\"selectionDirect\":true";
+        msg += ",\"context\":" + activeContext_.toJsonObject() + "}";
+        if (settings_.floatingWidget) pill_.setState("transcribing");
         emitRawJsonLine(msg);
     }
 
+    void releaseOwnership() {
+        session_ = Session::Idle;
+        directive_ = Directive::None;
+    }
+
     void cancelActive(bool notifyHost, bool playCue = true) {
-        KillTimer(msgHwnd_, kTimerHoldThreshold);
-        KillTimer(msgHwnd_, kTimerReadyCue);
-        KillTimer(msgHwnd_, kTimerFinishTail);
-        const bool wasActive = activeHold_;
-        activeHold_ = false;
-        directivePhase_ = false;
-        selectionDirectMode_ = false;
-        lastActivityMs_ = GetTickCount64();
-        capture_.cancelRecording();
-        pill_.setDirective({});
-        pill_.setPartialText({});
-        pill_.hideIsland();
-        if (wasActive) {
-            if (playCue) sound_.play(SoundCues::Cue::Cancel);
-            if (notifyHost) emitRawJsonLine("{\"type\":\"ptt_cancel\"}");
+        KillTimer(msgHwnd_, timerId(kTimerHoldThreshold));
+        KillTimer(msgHwnd_, timerId(kTimerReadyCue));
+        KillTimer(msgHwnd_, timerId(kTimerFinishTail));
+        if (session_ == Session::Recording || session_ == Session::DrainingTail) {
+            capture_.cancelRecording();
+            lastActivityMs_ = GetTickCount64();
         }
+        if (session_ != Session::Idle) {
+            if (notifyHost) emitRawJsonLine(pttMessage("ptt_cancel") + "}");
+            if (playCue) sound_.play(SoundCues::Cue::Cancel);
+        }
+        releaseOwnership();
+        resultCard_.hide();
+        pill_.setState("idle");
     }
 
     static LRESULT CALLBACK keyboardProc(int nCode, WPARAM wp, LPARAM lp) {
@@ -518,41 +565,25 @@ private:
                 }
                 return 0;
             }
-            case WM_SAYLO_AUDIO_CHUNK: {
-                std::queue<std::vector<uint8_t>> chunks;
-                {
-                    std::lock_guard<std::mutex> lock(self->queueMu_);
-                    std::swap(chunks, self->chunkQueue_);
-                }
-                while (!chunks.empty()) {
-                    if (self->activeHold_ && !self->directivePhase_) {
-                        const auto &pcm = chunks.front();
-                        std::string m = "{\"type\":\"ptt_chunk\",\"sampleRate\":16000,\"pcmBase64\":"
-                            + jsonEscape(base64Encode(pcm.data(), pcm.size()));
-                        if (!self->chunkContextSent_) {
-                            self->chunkContextSent_ = true;
-                            m += ",\"context\":" + self->activeContext_.toJsonObject();
-                        }
-                        m += "}";
-                        emitRawJsonLine(m);
-                    }
-                    chunks.pop();
-                }
+            case WM_SAYLO_AUDIO_CHUNK:
+                self->drainChunks();
                 return 0;
-            }
             case WM_SAYLO_AUDIO_LEVEL:
-                self->pill_.setAudioLevel(static_cast<float>(wp) / 1000.0f);
+                if (self->session_ == Session::Recording) self->pill_.setAudioLevel(static_cast<float>(wp) / 1000.0f);
                 return 0;
             case WM_SAYLO_AUDIO_ERROR: {
-                std::queue<std::string> errs;
+                decltype(errQueue_) errors;
                 {
-                    std::lock_guard<std::mutex> lock(self->queueMu_);
-                    std::swap(errs, self->errQueue_);
+                    std::lock_guard lock(self->queueMu_);
+                    std::swap(errors, self->errQueue_);
                 }
-                while (!errs.empty()) {
-                    self->cancelActive(true);
-                    emitRawJsonLine("{\"type\":\"error\",\"code\":\"audio_capture\",\"message\":" + jsonEscape(errs.front()) + "}");
-                    errs.pop();
+                while (!errors.empty()) {
+                    const auto &[stream, error] = errors.front();
+                    if (self->capture_.isCurrentStream(stream)) {
+                        if (self->session_ == Session::Recording || self->session_ == Session::DrainingTail) self->cancelActive(true);
+                        emitRawJsonLine("{\"type\":\"error\",\"code\":\"audio_capture\",\"message\":" + jsonEscape(error) + "}");
+                    }
+                    errors.pop();
                 }
                 return 0;
             }
@@ -560,15 +591,19 @@ private:
                 PostQuitMessage(0);
                 return 0;
             case WM_TIMER:
-                if (wp == kTimerHoldThreshold) { self->onPrimaryHoldThreshold(); return 0; }
-                if (wp == kTimerReadyCue) {
-                    KillTimer(hwnd, kTimerReadyCue);
-                    if (self->activeHold_ && !self->directivePhase_ && !self->selectionDirectMode_) {
+                if (wp == self->timerId(kTimerHoldThreshold)) {
+                    KillTimer(hwnd, wp);
+                    self->onPrimaryHoldThreshold();
+                    return 0;
+                }
+                if (wp == self->timerId(kTimerReadyCue)) {
+                    KillTimer(hwnd, wp);
+                    if (self->session_ == Session::Recording && self->directive_ != Directive::Recording && self->directive_ != Directive::Selection) {
                         self->sound_.play(SoundCues::Cue::Ready);
                     }
                     return 0;
                 }
-                if (wp == kTimerFinishTail) { self->completeTailFinish(); return 0; }
+                if (wp == self->timerId(kTimerFinishTail)) { self->completeTailFinish(wp); return 0; }
                 if (wp == kTimerIdleCooldown) {
                     self->capture_.maybeIdleCooldown(GetTickCount64() - self->lastActivityMs_);
                     return 0;
@@ -585,37 +620,37 @@ private:
     ParsedWinHotkey secondaryHk_;
     ParsedWinHotkey historyHk_;
     SoundCues sound_;
-    AudioCapture capture_;
     DynamicIslandPill pill_;
     ResultCardWindow resultCard_;
     HistoryPickerWindow historyPicker_;
-    std::thread stdinThread_;
-    std::mutex queueMu_;
-    std::queue<std::string> hostLines_;
-    std::queue<std::vector<uint8_t>> chunkQueue_;
-    std::queue<std::string> errQueue_;
+    ApprovalCardWindow approvalCard_;
 
     bool leftCtrl_ = false, rightCtrl_ = false;
     bool leftAlt_ = false, rightAlt_ = false;
     bool leftShift_ = false, rightShift_ = false;
     bool leftWin_ = false, rightWin_ = false;
 
-    bool activeHold_ = false;
-    bool activeToggleMode_ = true;
-    bool directivePhase_ = false;
-    bool selectionDirectMode_ = false;
+    Session session_ = Session::Idle;
+    Directive directive_ = Directive::None;
+    Binding owner_ = Binding::Primary;
+    int primaryPress_ = 0, secondaryPress_ = 0;
+    std::string activeMode_;
     bool chunkContextSent_ = false;
-    bool primaryKeyDown_ = false;
-    bool secondaryKeyDown_ = false;
-    bool probingSelection_ = false;
-    bool pendingFinishSelectionDirect_ = false;
-    uint64_t lastPrimaryDownMs_ = 0;
+    UINT_PTR holdSequence_ = 0;
+    uint64_t pressedAtMs_ = 0;
     uint64_t lastStandaloneHistoryMs_ = 0;
     uint64_t lastActivityMs_ = 0;
-    std::string activeHoldId_;
-    std::string activeApprovalId_;
     WinContext activeContext_;
-    WinContext pendingFinishContext_;
+    WinContext historyContext_;
+
+    // Workers are stopped in the destructor body and precede their callback
+    // queues, lock and windows in reverse member destruction order.
+    std::mutex queueMu_;
+    std::queue<std::string> hostLines_;
+    std::queue<std::pair<UINT_PTR, std::string>> errQueue_;
+    std::atomic<bool> stopping_{false};
+    HANDLE stdinThread_ = nullptr;
+    AudioCapture capture_;
 };
 
 VoiceWinBridge *VoiceWinBridge::instance = nullptr;
@@ -628,16 +663,19 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     ULONG_PTR gdipToken = 0;
     Gdiplus::GdiplusStartup(&gdipToken, &gsi, nullptr);
 
-    VoiceWinBridge bridge;
-    if (bridge.init(hInst)) {
-        MSG msg{};
-        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+    int result = EXIT_FAILURE;
+    {
+        VoiceWinBridge bridge;
+        if (bridge.init(hInst)) {
+            MSG msg{};
+            BOOL rc;
+            while ((rc = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if (rc == 0) result = static_cast<int>(msg.wParam);
         }
-        bridge.shutdown();
     }
-
     Gdiplus::GdiplusShutdown(gdipToken);
-    return 0;
+    return result;
 }

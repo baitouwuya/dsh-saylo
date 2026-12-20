@@ -30,7 +30,8 @@ private final class VoiceOrb: PressTarget {
         switch state {
         case "preparing": colors = (.systemOrange, .systemYellow, 5)
         case "listening", "dictating": colors = (.systemMint, .cyan, 7)
-        case "transcribing", "polishing": colors = (.systemPurple, .systemOrange, 4)
+        case "transcribing": colors = (.systemPurple, .systemIndigo, 4)
+        case "polishing": colors = (.systemPurple, .systemOrange, 4)
         case "executing": colors = (.systemBlue, .cyan, 5)
         case "steering": colors = (.systemPurple, .systemPink, 5)
         case "error": colors = (.systemPink, .systemOrange, 1)
@@ -63,6 +64,10 @@ private final class VoiceOrb: PressTarget {
 private final class MiniWave: NSView {
     var state = "dictating"
     var rms: CGFloat = 0
+    private var polishMix: CGFloat = 0
+    private static let violet = NSColor(srgbRed: 0.79, green: 0.60, blue: 1, alpha: 1)
+    private static let indigo = NSColor(srgbRed: 0.48, green: 0.55, blue: 1, alpha: 1)
+    private static let gold = NSColor(srgbRed: 1, green: 0.75, blue: 0.30, alpha: 1)
     private var amplitude: CGFloat = 0
     private var history = Array(repeating: CGFloat(0), count: 5)
 
@@ -70,6 +75,9 @@ private final class MiniWave: NSView {
 
     func tick() {
         amplitude += (rms - amplitude) * (rms > amplitude ? 0.65 : 0.25)
+        // Reuse the bar's 60 Hz tick; partial transcript updates don't restart the fade.
+        if state == "polishing" { polishMix += (1 - polishMix) * 0.18 }
+        else { polishMix = 0 }
         history.removeFirst()
         history.append(amplitude)
         needsDisplay = true
@@ -137,7 +145,15 @@ private final class MiniWave: NSView {
         let maxHeights: [CGFloat] = [9, 14, 17, 14, 9]
         let processing = state == "transcribing" || state == "polishing"
         let directive = state == "directive"
-        let auraColor: NSColor = directive ? .systemYellow : processing ? .systemPurple : .systemMint
+        let start: NSColor, end: NSColor
+        if processing {
+            start = Self.violet.blended(withFraction: polishMix, of: .systemPurple) ?? Self.violet
+            end = Self.indigo.blended(withFraction: polishMix, of: Self.gold) ?? Self.indigo
+        } else {
+            start = directive ? .systemYellow : .systemMint
+            end = directive ? .systemPurple : .cyan
+        }
+        let auraColor = processing ? end : start
         auraColor.withAlphaComponent(processing ? 0.16 : 0.15 + amplitude * 0.16).setFill()
         NSBezierPath(ovalIn: NSRect(x: center.x - 9.5, y: center.y - 9.5, width: 19, height: 19)).fill()
         for i in 0..<5 {
@@ -151,14 +167,7 @@ private final class MiniWave: NSView {
                 energy = min(1, max(breath, live * 1.25))
             }
             let h = 3.6 + (maxHeights[i] - 3.6) * energy
-            let tint: NSColor
-            if directive {
-                tint = NSColor.systemYellow.blended(withFraction: CGFloat(i) / 4.0, of: .systemPurple) ?? .systemYellow
-            } else if processing {
-                tint = NSColor.systemPurple.blended(withFraction: CGFloat(i) / 4.0, of: .systemOrange) ?? .systemPurple
-            } else {
-                tint = NSColor.systemMint.blended(withFraction: CGFloat(i) / 4.0, of: .cyan) ?? .systemMint
-            }
+            let tint = start.blended(withFraction: CGFloat(i) / 4.0, of: end) ?? start
             tint.withAlphaComponent(0.96).setFill()
             let x = center.x + CGFloat(i - 2) * 3.6 - 1
             NSBezierPath(roundedRect: NSRect(x: x, y: center.y - h / 2, width: 2.1, height: h), xRadius: 1.05, yRadius: 1.05).fill()
@@ -233,6 +242,7 @@ private final class PassthroughView: NSView {
     private var resultFullText = ""
     private var resultCopyResetTimer: Timer?
     private var resultOutsideMonitor: Any?
+    private let resultDismissed: () -> Void
 
     var isShowingResultCard: Bool { mode == .resultCard && isVisible }
 
@@ -258,7 +268,8 @@ private final class PassthroughView: NSView {
     override var canBecomeMain: Bool { false }
 
     init(press: @escaping () -> Void, release: @escaping () -> Void,
-         cancel: @escaping () -> Void, focus: @escaping () -> Void) {
+         cancel: @escaping () -> Void, focus: @escaping () -> Void, resultDismissed: @escaping () -> Void) {
+        self.resultDismissed = resultDismissed
         let screen = NSScreen.main!.visibleFrame
         let rect = NSRect(x: screen.midX - 138, y: screen.minY + 36, width: 276, height: 64)
         super.init(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -510,9 +521,10 @@ private final class PassthroughView: NSView {
         removeResultOutsideMonitor()
         resultCopyResetTimer?.invalidate()
         resultCopyResetTimer = nil
-        guard mode == .resultCard else { return }
+        guard isShowingResultCard else { return }
+        resultDismissed()
         resultShadow.isHidden = true
-        if isVisible { orderOut(nil) }
+        orderOut(nil)
     }
 
     // Lightweight native Markdown -> NSAttributedString renderer for Dynamic Island Result Card

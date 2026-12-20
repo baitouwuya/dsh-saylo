@@ -9,15 +9,19 @@
 #include <QStandardPaths>
 #include <QString>
 #include <QThread>
+#include <QTimer>
 #include <QUuid>
-#include <cstdlib>
+#include <QStringList>
 
 namespace saylo {
 
 struct LinuxContext {
     QString appName;
     QString windowTitle;
+    QString windowId;
+    int pid = 0;
     QString selectedText;
+    bool selectionTruncated = false;
     bool isEditableText = true;
     bool isSecureField = false;
     bool isDshFrontmost = false;
@@ -26,12 +30,20 @@ struct LinuxContext {
         QJsonObject obj;
         if (!appName.isEmpty()) obj[QStringLiteral("appName")] = appName;
         if (!windowTitle.isEmpty()) obj[QStringLiteral("windowTitle")] = windowTitle;
+        if (pid > 0) obj[QStringLiteral("pid")] = pid;
+        if (selectionTruncated) obj[QStringLiteral("selectionTruncated")] = true;
         if (!selectedText.isEmpty()) obj[QStringLiteral("selectedText")] = selectedText;
         obj[QStringLiteral("isEditableText")] = isEditableText;
         if (isSecureField) obj[QStringLiteral("isSecureField")] = true;
         obj[QStringLiteral("isDshFrontmost")] = isDshFrontmost;
         return obj;
     }
+};
+
+struct PasteResult {
+    bool ok;
+    QString mode;
+    QString error;
 };
 
 struct FcitxFocusInfo {
@@ -63,7 +75,7 @@ public:
             proc.waitForFinished(50);
             return {};
         }
-        if (proc.exitCode() != 0) return {};
+        if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) return {};
         return QString::fromUtf8(proc.readAllStandardOutput());
     }
 
@@ -108,45 +120,54 @@ public:
         if (!QStandardPaths::findExecutable(QStringLiteral("xclip")).isEmpty()) {
             return runQuick(QStringLiteral("xclip"), {QStringLiteral("-o"), QStringLiteral("-selection"), QStringLiteral("clipboard")}, 150);
         }
-        return {};
+        return runQuick(QStringLiteral("xsel"), {QStringLiteral("--clipboard"), QStringLiteral("--output")}, 150);
+    }
+
+    static bool writeClipboard(const QString &program, const QStringList &args, const QByteArray &bytes) {
+        QProcess proc;
+        proc.start(program, args);
+        if (!proc.waitForStarted(200)) return false;
+        if (!bytes.isEmpty() && proc.write(bytes) != bytes.size()) return false;
+        proc.closeWriteChannel();
+        return proc.waitForFinished(350) && proc.exitStatus() == QProcess::NormalExit
+            && proc.exitCode() == 0 && proc.bytesToWrite() == 0;
     }
 
     static bool copyToClipboard(const QString &text, bool sensitive = false) {
-        const QByteArray bytes = text.toUtf8();
+        QString program;
+        QStringList args;
         if (isWayland() && !QStandardPaths::findExecutable(QStringLiteral("wl-copy")).isEmpty()) {
-            QStringList args = {QStringLiteral("--type"), QStringLiteral("text/plain;charset=utf-8")};
+            program = QStringLiteral("wl-copy");
+            args = {QStringLiteral("--type"), QStringLiteral("text/plain;charset=utf-8")};
             if (sensitive) args << QStringLiteral("--sensitive");
-            QProcess proc;
-            proc.start(QStringLiteral("wl-copy"), args);
-            if (proc.waitForStarted(200)) {
-                proc.write(bytes);
-                proc.closeWriteChannel();
-                proc.waitForFinished(350);
-                return true;
-            }
+        } else if (!QStandardPaths::findExecutable(QStringLiteral("xclip")).isEmpty()) {
+            program = QStringLiteral("xclip");
+            args = {QStringLiteral("-selection"), QStringLiteral("clipboard"), QStringLiteral("-in")};
+        } else {
+            program = QStringLiteral("xsel");
+            args = {QStringLiteral("--clipboard"), QStringLiteral("--input")};
         }
-        if (!QStandardPaths::findExecutable(QStringLiteral("xclip")).isEmpty()) {
-            QProcess proc;
-            proc.start(QStringLiteral("xclip"), {QStringLiteral("-selection"), QStringLiteral("clipboard")});
-            if (proc.waitForStarted(200)) {
-                proc.write(bytes);
-                proc.closeWriteChannel();
-                proc.waitForFinished(350);
-                return true;
-            }
-        }
-        return false;
+        return writeClipboard(program, args, text.toUtf8());
     }
 
-    static void clearClipboard() {
+    static bool clearClipboard() {
         if (isWayland() && !QStandardPaths::findExecutable(QStringLiteral("wl-copy")).isEmpty()) {
-            runQuick(QStringLiteral("wl-copy"), {QStringLiteral("--clear")}, 150);
+            return writeClipboard(QStringLiteral("wl-copy"), {QStringLiteral("--clear")}, {});
         }
+        if (!QStandardPaths::findExecutable(QStringLiteral("xsel")).isEmpty()) {
+            return writeClipboard(QStringLiteral("xsel"), {QStringLiteral("--clipboard"), QStringLiteral("--clear")}, {});
+        }
+        return copyToClipboard({}); // xclip takes ownership with an empty selection.
+    }
+
+    static bool restoreIfUnchanged(const QString &saved, const QString &expected) {
+        if (readClipboard() != expected) return false;
+        return saved.isEmpty() ? clearClipboard() : copyToClipboard(saved, true);
     }
 
     static bool hasKeyInjector() {
         return !QStandardPaths::findExecutable(QStringLiteral("ydotool")).isEmpty()
-            || !QStandardPaths::findExecutable(QStringLiteral("wtype")).isEmpty()
+            || (isWayland() && !QStandardPaths::findExecutable(QStringLiteral("wtype")).isEmpty())
             || (!isWayland() && !QStandardPaths::findExecutable(QStringLiteral("xdotool")).isEmpty());
     }
 
@@ -157,61 +178,58 @@ public:
         if (!QStandardPaths::findExecutable(QStringLiteral("xclip")).isEmpty()) {
             return runQuick(QStringLiteral("xclip"), {QStringLiteral("-o"), QStringLiteral("-selection"), QStringLiteral("primary")}, 120);
         }
-        return {};
+        return runQuick(QStringLiteral("xsel"), {QStringLiteral("--primary"), QStringLiteral("--output")}, 120);
+    }
+
+    // Ctrl+Shift+C/V in terminals: plain Ctrl+C would send SIGINT.
+    static bool sendShortcut(bool paste, bool terminal) {
+        const QString key = paste ? QStringLiteral("v") : QStringLiteral("c");
+        QProcess proc;
+        if (!QStandardPaths::findExecutable(QStringLiteral("ydotool")).isEmpty()) {
+            const QString code = paste ? QStringLiteral("47") : QStringLiteral("46");
+            QStringList args{QStringLiteral("key"), QStringLiteral("29:1")};
+            if (terminal) args << QStringLiteral("42:1");
+            args << (code + QStringLiteral(":1")) << (code + QStringLiteral(":0"));
+            if (terminal) args << QStringLiteral("42:0");
+            args << QStringLiteral("29:0");
+            proc.start(QStringLiteral("ydotool"), args);
+        } else if (isWayland()) {
+            QStringList args{QStringLiteral("-M"), QStringLiteral("ctrl")};
+            if (terminal) args << QStringLiteral("-M") << QStringLiteral("shift");
+            args << key;
+            if (terminal) args << QStringLiteral("-m") << QStringLiteral("shift");
+            args << QStringLiteral("-m") << QStringLiteral("ctrl");
+            proc.start(QStringLiteral("wtype"), args);
+        } else {
+            const QString mods = terminal ? QStringLiteral("ctrl+shift+") : QStringLiteral("ctrl+");
+            proc.start(QStringLiteral("xdotool"), {QStringLiteral("key"), mods + key});
+        }
+        return proc.waitForFinished(paste ? 500 : 300) && proc.exitStatus() == QProcess::NormalExit
+            && proc.exitCode() == 0;
     }
 
     // Active non-destructive Ctrl+C (or Ctrl+Shift+C in terminals) selection probe.
     // Uses a unique --sensitive sentinel instead of `wl-copy --clear` because KDE Klipper's
     // "Prevent empty clipboard" immediately restores old clipboard content after `--clear`,
     // which previously caused false-positive selection detection when nothing was selected.
-    static QString probeActiveSelection(const QString &appHint, bool isSecureField) {
-        if (isSecureField || !hasKeyInjector()) return {};
-        const bool terminal = isTerminalApp(appHint);
+    static void probeActiveSelection(LinuxContext &ctx) {
+        if (ctx.isSecureField || !hasKeyInjector()) return;
         const QString saved = readClipboard();
         const QString sentinel = QStringLiteral("__dsh_saylo_probe_%1__")
                                      .arg(QUuid::createUuid().toString(QUuid::Id128));
-        if (!copyToClipboard(sentinel, true)) return {};
+        if (!copyToClipboard(sentinel, true)) return;
         QThread::msleep(25);
 
-        bool sent = false;
-        if (!QStandardPaths::findExecutable(QStringLiteral("ydotool")).isEmpty()) {
-            // LeftCtrl(29) + C(46), or LeftCtrl(29) + LeftShift(42) + C(46) in terminals (never send SIGINT!).
-            const QStringList args = terminal
-                ? QStringList{QStringLiteral("key"), QStringLiteral("29:1"), QStringLiteral("42:1"), QStringLiteral("46:1"),
-                              QStringLiteral("46:0"), QStringLiteral("42:0"), QStringLiteral("29:0")}
-                : QStringList{QStringLiteral("key"), QStringLiteral("29:1"), QStringLiteral("46:1"),
-                              QStringLiteral("46:0"), QStringLiteral("29:0")};
-            QProcess proc;
-            proc.start(QStringLiteral("ydotool"), args);
-            sent = proc.waitForFinished(300) && proc.exitCode() == 0;
-        } else if (isWayland() && !QStandardPaths::findExecutable(QStringLiteral("wtype")).isEmpty()) {
-            const QStringList args = terminal
-                ? QStringList{QStringLiteral("-M"), QStringLiteral("ctrl"), QStringLiteral("-M"), QStringLiteral("shift"),
-                              QStringLiteral("c"), QStringLiteral("-m"), QStringLiteral("shift"), QStringLiteral("-m"), QStringLiteral("ctrl")}
-                : QStringList{QStringLiteral("-M"), QStringLiteral("ctrl"), QStringLiteral("c"), QStringLiteral("-m"), QStringLiteral("ctrl")};
-            QProcess proc;
-            proc.start(QStringLiteral("wtype"), args);
-            sent = proc.waitForFinished(300) && proc.exitCode() == 0;
-        } else if (!isWayland() && !QStandardPaths::findExecutable(QStringLiteral("xdotool")).isEmpty()) {
-            QProcess proc;
-            proc.start(QStringLiteral("xdotool"), {QStringLiteral("key"), terminal ? QStringLiteral("ctrl+shift+c") : QStringLiteral("ctrl+c")});
-            sent = proc.waitForFinished(300) && proc.exitCode() == 0;
-        }
-
+        if (readClipboard() != sentinel) return;
         QString probed;
-        if (sent) {
+        if (sendShortcut(false, isTerminalApp(ctx.appName))) {
             QThread::msleep(65);
             const QString after = readClipboard();
-            if (!after.isEmpty() && after != sentinel) {
-                probed = after;
-            }
+            if (after != sentinel) probed = after;
         }
-        // Restore prior clipboard cleanly (marked --sensitive so Klipper doesn't record probe churn).
-        if (!saved.isEmpty()) {
-            copyToClipboard(saved, true);
-        } else {
-            clearClipboard();
-        }
+        // Compare immediately before restoring: a later user copy owns the clipboard.
+        const QString &expected = probed.isEmpty() ? sentinel : probed;
+        if (!restoreIfUnchanged(saved, expected)) return;
 
         // Guard against code editors (VS Code, Cursor, Antigravity, Kate, Zed, JetBrains) that
         // auto-copy the entire current line (ending with '\n') on Ctrl+C when selection is empty.
@@ -219,30 +237,38 @@ public:
             QStringLiteral("(code|cursor|antigravity|kate|kwrite|zed|jetbrains|idea|pycharm|clion|webstorm|goland)")
         );
         if (!probed.isEmpty() && probed.endsWith(QLatin1Char('\n'))
-            && lineCopyEditors.match(appHint.toLower()).hasMatch()) {
+            && lineCopyEditors.match(ctx.appName.toLower()).hasMatch()) {
             const QString primary = readPrimarySelection();
             if (primary != probed && primary != probed.chopped(1)) {
-                return {};
+                return;
             }
         }
-
-        if (probed.size() > 8000) probed.truncate(8000);
-        return probed;
+        ctx.selectionTruncated = probed.size() > 8000;
+        ctx.selectedText = probed.left(8000);
     }
 
-    static LinuxContext captureContext(bool probeSelection = false) {
+    static QString windowTool() {
+        return QStandardPaths::findExecutable(QStringLiteral("kdotool")).isEmpty()
+            ? QStringLiteral("xdotool") : QStringLiteral("kdotool");
+    }
+
+    static QString activeWindow(const QString &tool) {
+        return runQuick(tool, {QStringLiteral("getactivewindow")}, 150).trimmed();
+    }
+
+    static int windowPid(const QString &tool, const QString &window) {
+        return runQuick(tool, {QStringLiteral("getwindowpid"), window}, 150).trimmed().toInt();
+    }
+
+    static LinuxContext captureContext() {
         LinuxContext ctx;
         const FcitxFocusInfo fcitx = queryFcitxFocus();
-
-        if (!QStandardPaths::findExecutable(QStringLiteral("kdotool")).isEmpty()) {
-            const QString winId = runQuick(QStringLiteral("kdotool"), {QStringLiteral("getactivewindow")}, 150).trimmed();
-            if (!winId.isEmpty()) {
-                ctx.appName = runQuick(QStringLiteral("kdotool"), {QStringLiteral("getwindowclassname"), winId}, 150).trimmed();
-                ctx.windowTitle = runQuick(QStringLiteral("kdotool"), {QStringLiteral("getwindowname"), winId}, 150).trimmed();
-            }
-        } else if (!QStandardPaths::findExecutable(QStringLiteral("xdotool")).isEmpty()) {
-            ctx.windowTitle = runQuick(QStringLiteral("xdotool"), {QStringLiteral("getactivewindow"), QStringLiteral("getwindowname")}, 150).trimmed();
-            ctx.appName = runQuick(QStringLiteral("xdotool"), {QStringLiteral("getactivewindow"), QStringLiteral("getwindowclassname")}, 150).trimmed();
+        const QString tool = windowTool();
+        ctx.windowId = activeWindow(tool);
+        if (!ctx.windowId.isEmpty()) {
+            ctx.pid = windowPid(tool, ctx.windowId);
+            ctx.appName = runQuick(tool, {QStringLiteral("getwindowclassname"), ctx.windowId}, 150).trimmed();
+            ctx.windowTitle = runQuick(tool, {QStringLiteral("getwindowname"), ctx.windowId}, 150).trimmed();
         }
         if (ctx.appName.isEmpty() && !fcitx.focusedProgram.isEmpty()) {
             ctx.appName = fcitx.focusedProgram;
@@ -266,53 +292,36 @@ public:
             ctx.isEditableText = !readOnlyApps.match(combined).hasMatch();
         }
 
-        if (probeSelection) {
-            ctx.selectedText = probeActiveSelection(ctx.appName, ctx.isSecureField);
-        }
         return ctx;
     }
 
-    // Zero-loss paste: always writes clipboard first, then triggers Ctrl+V (or Ctrl+Shift+V in terminals).
-    // Returns "pasted" or "clipboard".
-    static QString pasteText(const QString &text, const QString &appHint = {}) {
-        copyToClipboard(text, false);
-        QThread::msleep(35);
-        const bool isTerminal = isTerminalApp(appHint);
+    static bool targetStillActive(const LinuxContext &ctx, int targetPid) {
+        const int expectedPid = targetPid > 0 ? targetPid : ctx.pid;
+        if (ctx.windowId.isEmpty() && expectedPid <= 0) {
+            // With no window tool, the only app identity came from Fcitx.
+            return ctx.appName.isEmpty() || queryFcitxFocus().focusedProgram == ctx.appName;
+        }
+        const QString tool = windowTool();
+        const QString current = activeWindow(tool);
+        if (current.isEmpty() || (!ctx.windowId.isEmpty() && current != ctx.windowId)) return false;
+        return expectedPid <= 0 || windowPid(tool, current) == expectedPid;
+    }
 
-        if (!QStandardPaths::findExecutable(QStringLiteral("ydotool")).isEmpty()) {
-            QStringList args = {QStringLiteral("key")};
-            if (isTerminal) {
-                args << QStringLiteral("29:1") << QStringLiteral("42:1") << QStringLiteral("47:1")
-                     << QStringLiteral("47:0") << QStringLiteral("42:0") << QStringLiteral("29:0");
-            } else {
-                args << QStringLiteral("29:1") << QStringLiteral("47:1")
-                     << QStringLiteral("47:0") << QStringLiteral("29:0");
-            }
-            QProcess proc;
-            proc.start(QStringLiteral("ydotool"), args);
-            if (proc.waitForFinished(500) && proc.exitCode() == 0) {
-                return QStringLiteral("pasted");
-            }
+    static PasteResult pasteText(const QString &text, const LinuxContext &ctx, int targetPid = 0) {
+        const QString saved = readClipboard();
+        if (!copyToClipboard(text)) {
+            return {false, QStringLiteral("failed"), QStringLiteral("写入剪贴板失败")};
         }
-        if (isWayland() && !QStandardPaths::findExecutable(QStringLiteral("wtype")).isEmpty()) {
-            QStringList args = isTerminal
-                ? QStringList{QStringLiteral("-M"), QStringLiteral("ctrl"), QStringLiteral("-M"), QStringLiteral("shift"),
-                              QStringLiteral("v"), QStringLiteral("-m"), QStringLiteral("shift"), QStringLiteral("-m"), QStringLiteral("ctrl")}
-                : QStringList{QStringLiteral("-M"), QStringLiteral("ctrl"), QStringLiteral("v"), QStringLiteral("-m"), QStringLiteral("ctrl")};
-            QProcess proc;
-            proc.start(QStringLiteral("wtype"), args);
-            if (proc.waitForFinished(500) && proc.exitCode() == 0) {
-                return QStringLiteral("pasted");
-            }
+        QThread::msleep(35);
+        if (readClipboard() != text) {
+            return {false, QStringLiteral("failed"), QStringLiteral("剪贴板内容已更改")};
         }
-        if (!isWayland() && !QStandardPaths::findExecutable(QStringLiteral("xdotool")).isEmpty()) {
-            QProcess proc;
-            proc.start(QStringLiteral("xdotool"), {QStringLiteral("key"), isTerminal ? QStringLiteral("ctrl+shift+v") : QStringLiteral("ctrl+v")});
-            if (proc.waitForFinished(500) && proc.exitCode() == 0) {
-                return QStringLiteral("pasted");
-            }
+        if (!hasKeyInjector() || !targetStillActive(ctx, targetPid) || !sendShortcut(true, isTerminalApp(ctx.appName))) {
+            return {true, QStringLiteral("clipboard"), {}};
         }
-        return QStringLiteral("clipboard");
+        // Let the target consume the temporary paste before restoring, as on macOS.
+        QTimer::singleShot(220, [saved, text]() { restoreIfUnchanged(saved, text); });
+        return {true, QStringLiteral("pasted"), {}};
     }
 };
 

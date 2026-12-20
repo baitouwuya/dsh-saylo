@@ -4,10 +4,13 @@
 #define NOMINMAX
 #include <windows.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -283,13 +286,27 @@ inline std::string serializeJsonValue(const JsonVal &v) {
     }
 }
 
-inline void emitRawJsonLine(const std::string &line) {
-    std::string full = line + "\n";
-    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (hOut && hOut != INVALID_HANDLE_VALUE) {
+inline bool emitRawJsonLine(const std::string &line) {
+    static std::mutex output;
+    static bool failed = false;
+    std::lock_guard lock(output);
+    if (failed) return false;
+    const std::string full = line + '\n';
+    const HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    size_t offset = 0;
+    while (offset < full.size()) {
+        const auto count = static_cast<DWORD>(std::min<size_t>(full.size() - offset, MAXDWORD));
         DWORD written = 0;
-        WriteFile(hOut, full.data(), static_cast<DWORD>(full.size()), &written, nullptr);
+        if (!out || out == INVALID_HANDLE_VALUE || !WriteFile(out, full.data() + offset, count, &written, nullptr) || !written) {
+            // All protocol writes run on the window thread. A broken or partial
+            // NDJSON stream cannot be resumed at the next message boundary.
+            failed = true;
+            PostQuitMessage(EXIT_FAILURE);
+            return false;
+        }
+        offset += written;
     }
+    return true;
 }
 
 } // namespace saylo

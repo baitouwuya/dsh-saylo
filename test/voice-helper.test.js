@@ -63,7 +63,7 @@ function fixture(t, { stubborn, overrides, ...options } = {}) {
 test('native NDJSON handles split/coalesced frames, submits PCM once and forwards status, settings and focus', async t => {
   const { ctx, children: [p], calls } = fixture(t)
   await until(() => p.messages.length === 3)
-  assert.deepEqual(p.messages, [{ type: 'settings', enabled: true, floatingWidget: true, soundCues: true, hardwareAec: true, holdDirective: true, cancelEmptyDirective: true, historyHotkey: 'double_f5', inputMode: 'dictation', pttHotkey: 'f5',
+  assert.deepEqual(p.messages, [{ type: 'settings', enabled: true, floatingWidget: true, soundCues: true, hardwareAec: true, holdDirective: true, cancelEmptyDirective: true, historyHotkey: defaults.historyHotkey, inputMode: 'dictation', pttHotkey: defaults.pttHotkey,
     triggerMode: 'toggle', secondaryHotkey: 'off', secondaryAction: 'agent', screenContext: true, micWarmMode: 'smart', voiceApproval: true },
     { type: 'status', state: 'idle' }, { type: 'approval', approval: null }])
   p.send(start.slice(0, 7))
@@ -73,10 +73,10 @@ test('native NDJSON handles split/coalesced frames, submits PCM once and forward
   assert.deepEqual(calls.map(c => c.slice(0, 4)), [['listening', undefined, undefined], ['submit', 1, Buffer.from([1, 2, 3, 4]), 'pcm'], ['focus']])
   ctx.emit('voice-enhance/status', { state: 'steering', lastTranscript: '改为\n暂停' })
   ctx.emit('voice-enhance/settings', { ...defaults, pttHotkey: 'off', micWarmMode: 'always' })
-  await until(() => p.messages.length === 6)
-  assert.deepEqual(p.messages[4], { type: 'status', state: 'steering', lastTranscript: '改为\n暂停' })
-  assert.equal(p.messages[5].pttHotkey, 'off')
-  assert.equal(p.messages[5].micWarmMode, 'always')
+  await until(() => p.messages.at(-1)?.pttHotkey === 'off')
+  assert.equal(p.messages[3].state, 'idle')
+  assert.deepEqual(p.messages.at(-2), { type: 'status', state: 'steering', lastTranscript: '改为\n暂停' })
+  assert.equal(p.messages.at(-1).micWarmMode, 'always')
 })
 
 test('Escape discards only its capture; widget Stop and Host Stop invalidate late PCM', async t => {
@@ -164,7 +164,8 @@ test('unexpected exits back off exponentially and disabling cancels scheduled re
 test('unresponsive helper is terminated after graceful quit', async t => {
   const { children: [p], dispose } = fixture(t, { stubborn: true })
   await until(() => p.messages.length === 3)
-  dispose()
+  await dispose()
+  assert.equal(p.signalCode, 'SIGTERM')
   assert.equal((await p.done).signal, 'SIGTERM')
   assert.equal(p.messages.at(-1).type, 'quit')
 })
@@ -285,7 +286,7 @@ test('auto-release is bound to the native hold, never submits twice and ignores 
     submitAudioBuffer(id) { submitted.push(id); if (id === 2) return finishing.promise },
     pushAudioChunk(captureId) { ctx.emit('voice-enhance/auto-release', { captureId }) },
   } })
-  const down = holdId => frame('ptt_start', { holdId, source: 'f5' })
+  const down = holdId => frame('ptt_start', { holdId, source: defaults.pttHotkey })
   const chunk = frame('ptt_chunk', { sampleRate: 16000, pcmBase64: 'AQI=' })
   const endpoint = captureId => ctx.emit('voice-enhance/auto-release', { captureId })
   const releases = () => p.messages.filter(msg => msg.type === 'auto_release')
@@ -318,27 +319,64 @@ test('external registerHotkey API binds secondary hotkey generically and guards 
   let external = []
   const { ctx, children: [p], warnings } = fixture(t, {
     overrides: {
-      settings: () => ({ ...defaults, inputMode: 'dictation', pttHotkey: 'f5', triggerMode: 'toggle', secondaryHotkey: 'off' }),
       registeredHotkeys: () => external,
     },
   })
   await until(() => p.messages.length === 3)
-  assert.equal(p.messages[0].pttHotkey, 'f5')
+  assert.equal(p.messages[0].pttHotkey, defaults.pttHotkey)
   assert.equal(p.messages[0].secondaryHotkey, 'off')
 
-  external = [{ id: 'consumer-plugin', label: 'Consumer', hotkey: 'right_option', triggerMode: 'hold', action: 'agent' }]
+  external = [{ id: 'consumer-plugin', label: 'Consumer', hotkey: 'right_control', triggerMode: 'hold', action: 'agent' }]
   ctx.emit('voice-enhance/hotkeys', external)
   await until(() => p.messages.length === 4)
-  assert.equal(p.messages[3].pttHotkey, 'f5')
-  assert.equal(p.messages[3].secondaryHotkey, 'right_option')
+  assert.equal(p.messages[3].pttHotkey, defaults.pttHotkey)
+  assert.equal(p.messages[3].secondaryHotkey, 'right_control')
   assert.equal(p.messages[3].secondaryTriggerMode, 'hold')
   assert.equal(p.messages[3].secondaryAction, 'agent')
 
-  // Conflict with primary hotkey (f5) warns and keeps primary binding intact.
-  external = [{ id: 'consumer-plugin', label: 'Consumer', hotkey: 'f5', triggerMode: 'hold', action: 'agent' }]
+  // A conflict warns and keeps the platform's primary binding intact.
+  external = [{ id: 'consumer-plugin', label: 'Consumer', hotkey: defaults.pttHotkey, triggerMode: 'hold', action: 'agent' }]
   ctx.emit('voice-enhance/hotkeys', external)
   await until(() => p.messages.length === 5)
-  assert.equal(p.messages[4].pttHotkey, 'f5')
+  assert.equal(p.messages[4].pttHotkey, defaults.pttHotkey)
   assert.equal(p.messages[4].secondaryHotkey, 'off')
   assert.ok(warnings.some(w => /conflicts with primary hotkey/.test(w)))
+})
+
+test('stale hold frames are ignored, and both cancellation and agent completion send terminal status', async t => {
+  const chunks = []
+  const { children: [p], calls, warnings } = fixture(t, { overrides: {
+    liveStatus: () => ({ state: 'executing' }),
+    pushAudioChunk: (id, bytes) => chunks.push([id, ...bytes]),
+  } })
+  const data = { sampleRate: 16000, pcmBase64: 'AQI=' }
+  await until(() => p.messages.length === 3)
+  p.send(frame('ptt_start', { holdId: 'old' }) + frame('ptt_cancel', { holdId: 'old' }) +
+    frame('ptt_start', { holdId: 'new' }) + frame('ptt_chunk', { holdId: 'old' }) +
+    frame('ptt_audio', { holdId: 'old', ...data }) + frame('ptt_cancel', { holdId: 'old' }) +
+    frame('ptt_chunk', { holdId: 'new', ...data }) + frame('ptt_audio', { holdId: 'new', ...data }))
+  await until(() => p.messages.filter(m => m.state === 'idle').length === 2)
+  assert.deepEqual(chunks, [[2, 1, 2]])
+  assert.deepEqual(calls.map(([action, id]) => [action, id]), [['listening', undefined], ['idle', 1], ['listening', undefined], ['submit', 2]])
+  assert.deepEqual(warnings, [])
+})
+
+test('rapid hide/show waits for widget retirement; history clear and empty card termination reach its replacement', async t => {
+  const { ctx, children } = fixture(t, { stubborn: true })
+  await until(() => children[0].messages.length === 3)
+  ctx.emit('voice-enhance/settings', { ...defaults, floatingWidget: false })
+  ctx.emit('voice-enhance/settings', defaults)
+  assert.equal(children.length, 1)
+  await children[0].done
+  await until(() => children[1]?.messages.length === 3)
+  ctx.emit('voice-enhance/history', [{ text: 'hello' }])
+  ctx.emit('voice-enhance/history', [])
+  const terminal = { captureId: 'hold', status: 'cancelled', title: '总结', text: '', streaming: false }
+  ctx.emit('voice-enhance/island-result', terminal)
+  await until(() => children[1].messages.length === 6)
+  assert.deepEqual(children[1].messages.slice(3), [
+    { type: 'history_items', items: [{ text: 'hello' }] }, { type: 'history_items', items: [] },
+    { type: 'island_result', ...terminal },
+  ])
+  assert.equal(children.length, 2)
 })

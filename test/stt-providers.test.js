@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { EventEmitter } from 'node:events'
-import { PassThrough } from 'node:stream'
+import { setImmediate as tick } from 'node:timers/promises'
+import { makeFakeWorker } from './fixtures/audio-worker.js'
 import { createSttProviders, QWEN_PROVIDER_ID, CUSTOM_PROVIDER_ID, buildContextPrompt } from '../lib/stt-providers.js'
 import { defaults, validateSettings } from '../lib/settings.js'
 import { createVoice } from '../lib/voice.js'
@@ -18,9 +18,9 @@ function mockWave(bytes = 6400) {
 }
 
 test('settings validate qwen3-asr-local, custom-openai-stt and customSttUrl', () => {
-  const qwen = validateSettings({ sttProvider: 'qwen3-asr-local', qwenAsrModel: 'mlx-community/Qwen3-ASR-0.6B-bf16' })
+  const qwen = validateSettings({ sttProvider: 'qwen3-asr-local', qwenAsrModel: 'Qwen/Qwen3-ASR-0.6B' })
   assert.equal(qwen.sttProvider, 'qwen3-asr-local')
-  assert.equal(qwen.qwenAsrModel, 'mlx-community/Qwen3-ASR-0.6B-bf16')
+  assert.equal(qwen.qwenAsrModel, 'Qwen/Qwen3-ASR-0.6B')
 
   const custom = validateSettings({
     sttProvider: 'custom-openai-stt',
@@ -61,36 +61,11 @@ test('custom-openai-stt sends multipart WAV with Authorization and context promp
 })
 
 test('qwen3-asr-local manages NDJSON worker lifecycle, passes context and registers with host speechToText', async () => {
-  const sent = [], registered = [], spawnOpts = []
-  const fakeSpawn = (_cmd, _args, opts) => {
-    spawnOpts.push(opts)
-    const child = new EventEmitter()
-    child.stdin = new PassThrough()
-    child.stdout = new PassThrough()
-    child.stderr = new PassThrough()
-    child.killed = false
-    child.kill = () => { child.killed = true; child.emit('exit', 0, null) }
-    queueMicrotask(() => child.stdout.write('{"type":"ready","pid":123}\n'))
-    let buf = ''
-    child.stdin.on('data', chunk => {
-      buf += chunk.toString('utf8')
-      let idx
-      while ((idx = buf.indexOf('\n')) >= 0) {
-        const msg = JSON.parse(buf.slice(0, idx))
-        buf = buf.slice(idx + 1)
-        sent.push(msg)
-        if (msg.cmd === 'transcribe') {
-          child.stdout.write(JSON.stringify({ id: msg.id, ok: true, text: '打开 Zed 编辑器', audioSeconds: 0.2, inferenceSeconds: 0.15 }) + '\n')
-        } else if (msg.cmd === 'quit') {
-          child.stdout.write(JSON.stringify({ id: msg.id, ok: true }) + '\n')
-          child.emit('exit', 0, null)
-        }
-      }
-    })
-    return child
-  }
-
-  let currentSettings = { ...defaults, customSttUrl: '' }
+  const registered = []
+  const { sent, starts, spawnImpl } = makeFakeWorker(() => ({
+    text: '打开 Zed 编辑器', audioSeconds: 0.2, inferenceSeconds: 0.15,
+  }))
+  let currentSettings = { customSttUrl: '' }
   const hostStt = {
     register(provider) {
       registered.push(provider)
@@ -100,7 +75,7 @@ test('qwen3-asr-local manages NDJSON worker lifecycle, passes context and regist
   const stt = createSttProviders(
     { get: k => (k === 'speechToText' ? hostStt : undefined) },
     () => currentSettings,
-    { pythonPath: process.execPath, workerPath: import.meta.filename, spawnImpl: fakeSpawn, idleUnloadMs: 0 },
+    { pythonPath: process.execPath, workerPath: import.meta.filename, spawnImpl, idleUnloadMs: 0 },
   )
 
   const unregister = stt.registerWithHost()
@@ -118,13 +93,74 @@ test('qwen3-asr-local manages NDJSON worker lifecycle, passes context and regist
   const res = await stt.transcribe(QWEN_PROVIDER_ID, mockWave(), { context: buildContextPrompt({ apps: ['Zed'], screenTerms: ['Markdown'] }) })
   assert.equal(res.text, '打开 Zed 编辑器')
   assert.equal(sent[0].cmd, 'transcribe')
-  assert.equal(sent[0].model, 'mlx-community/Qwen3-ASR-1.7B-8bit')
-  assert.equal(sent[0].context, 'Apps: Zed; UI: Markdown')
+  assert.equal(sent[0].model, defaults.qwenAsrModel)
+  assert.equal(sent[0].context, 'UI: Markdown; Apps: Zed')
 
   await stt.dispose()
   await unregister()
   assert.equal(sent.at(-1).cmd, 'quit')
-  assert.equal(spawnOpts[0].cwd, import.meta.dirname)
+  assert.equal(starts[0].options.cwd, import.meta.dirname)
+})
+
+test('ASR context reserves the 240-character budget for personal and screen terms first', () => {
+  for (const id of [QWEN_PROVIDER_ID, CUSTOM_PROVIDER_ID]) {
+    const prompt = buildContextPrompt({
+      apps: ['App'.repeat(100)], window: 'Window'.repeat(60),
+      personalTerms: ['VoiceCapture', 'DeepSeek'], screenTerms: ['ScreenKit', 'DocumentId'],
+    }, id)
+    assert.equal(prompt.length, 240)
+    assert.match(prompt, /Terms: VoiceCapture, DeepSeek; UI: ScreenKit, DocumentId/)
+  }
+})
+
+test('Qwen partials expose stable text independently of the changing caption', async t => {
+  const replies = [{ text: ' stable tail ', stableText: ' stable ' }, { text: ' another ' }]
+  const { spawnImpl } = makeFakeWorker(({ cmd }) => cmd === 'stream_chunk' ? replies.shift() : {})
+  const stt = createSttProviders({}, () => defaults, { pythonPath: process.execPath, spawnImpl })
+  t.after(() => stt.dispose())
+  const stream = stt.openStream(QWEN_PROVIDER_ID)
+  const partials = []
+  for (let i = 0; i < 2; i++) stream.feed(Buffer.alloc(2), (text, meta) => partials.push([text, meta]))
+  await stream.finish()
+  assert.deepEqual(partials, [['stable tail', { stableText: 'stable' }], ['another', { stableText: '' }]])
+})
+
+test('warmup, transcription and closing one stream cannot unload another idle live stream', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { sent, spawnImpl } = makeFakeWorker(() => ({}))
+  const stt = createSttProviders({}, () => defaults, { pythonPath: process.execPath, spawnImpl, idleUnloadMs: 100 })
+  t.after(() => stt.dispose())
+  const abort = new AbortController()
+  const first = stt.openStream(QWEN_PROVIDER_ID, { signal: abort.signal })
+  const second = stt.openStream(QWEN_PROVIDER_ID)
+  const unloads = () => sent.filter(m => m.cmd === 'unload').length
+  await stt.prewarm()
+  t.mock.timers.tick(100); await tick()
+  assert.equal(unloads(), 0)
+  await stt.transcribe(QWEN_PROVIDER_ID, mockWave())
+  await second.finish()
+  second.cancel()
+  await tick()
+  t.mock.timers.tick(100); await tick()
+  assert.equal(unloads(), 0)
+  abort.abort()
+  first.cancel()
+  await tick()
+  t.mock.timers.tick(100); await tick()
+  assert.equal(unloads(), 1)
+})
+
+test('a failed chunk cancels the worker stream and releases the idle unload guard', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { sent, spawnImpl } = makeFakeWorker(({ cmd }) => cmd === 'stream_chunk' ? { ok: false, error: 'decode failed' } : {})
+  const stt = createSttProviders({}, () => defaults, { pythonPath: process.execPath, spawnImpl, idleUnloadMs: 100 })
+  t.after(() => stt.dispose())
+  const stream = stt.openStream(QWEN_PROVIDER_ID)
+  stream.feed(Buffer.alloc(2))
+  await assert.rejects(stream.finish(), /decode failed/)
+  await tick()
+  t.mock.timers.tick(100); await tick()
+  assert.deepEqual(sent.map(m => m.cmd), ['stream_start', 'stream_chunk', 'stream_cancel', 'unload'])
 })
 
 test('createVoice routes qwen3-asr-local and custom-openai-stt with live context hotwords', async () => {
@@ -178,42 +214,23 @@ test('createVoice routes qwen3-asr-local and custom-openai-stt with live context
   const live = { appName: 'Mail', windowTitle: 'Draft', surroundingText: 'WidgetBridge', selectedText: 'documentId', screenLines: ['ScreenKit'] }
   for (currentProvider of [QWEN_PROVIDER_ID, CUSTOM_PROVIDER_ID]) {
     await voice.submitAudioBuffer(voice.begin(undefined, 'agent'), Buffer.alloc(6400), 'pcm', live)
-    assert.match(calls.at(-1).context, /Apps: Mail, Zed; Window: Draft; UI: documentId, WidgetBridge, ScreenKit/)
+    assert.match(calls.at(-1).context, /UI: documentId, WidgetBridge, ScreenKit; Apps: Mail, Zed; Window: Draft/)
     const pasted = []
     await voice.submitAudioBuffer(voice.begin(), Buffer.alloc(6400), 'pcm', live, text => pasted.push(text))
     assert.equal(pasted.length, 1)
-    assert.equal(calls.at(-1).context, 'Apps: Mail; Window: Draft; UI: documentId, WidgetBridge, ScreenKit')
+    assert.equal(calls.at(-1).context, 'UI: documentId, WidgetBridge, ScreenKit; Apps: Mail; Window: Draft')
   }
 })
 
 test('qwen3-asr-local streams partial transcripts during speech and finishes via stream_finish before polishing', async () => {
-  const sent = [], partials = [], pasted = []
-  const fakeSpawn = () => {
-    const child = new EventEmitter()
-    child.stdin = new PassThrough()
-    child.stdout = new PassThrough()
-    child.stderr = new PassThrough()
-    child.killed = false
-    child.kill = () => { child.killed = true; child.emit('exit', 0, null) }
-    queueMicrotask(() => child.stdout.write('{"type":"ready","pid":456}\n'))
-    let buf = ''
-    child.stdin.on('data', chunk => {
-      buf += chunk.toString('utf8')
-      let idx
-      while ((idx = buf.indexOf('\n')) >= 0) {
-        const msg = JSON.parse(buf.slice(0, idx))
-        buf = buf.slice(idx + 1)
-        sent.push(msg)
-        if (msg.cmd === 'stream_start') child.stdout.write(JSON.stringify({ id: msg.id, ok: true, streamId: msg.streamId }) + '\n')
-        else if (msg.cmd === 'stream_chunk') child.stdout.write(JSON.stringify({ id: msg.id, ok: true, text: '明天三点不对' }) + '\n')
-        else if (msg.cmd === 'stream_finish') child.stdout.write(JSON.stringify({ id: msg.id, ok: true, text: '明天三点不对四点开会', inferenceSeconds: 0.14 }) + '\n')
-        else if (msg.cmd === 'quit') { child.stdout.write(JSON.stringify({ id: msg.id, ok: true }) + '\n'); child.emit('exit', 0, null) }
-      }
-    })
-    return child
-  }
+  const partials = [], pasted = []
+  const { sent, spawnImpl } = makeFakeWorker(({ cmd }) => {
+    if (cmd === 'stream_chunk') return { text: '明天三点不对' }
+    if (cmd === 'stream_finish') return { text: '明天三点不对四点开会', inferenceSeconds: 0.14 }
+    return {}
+  })
   const stt = createSttProviders({}, () => ({ ...defaults, sttProvider: QWEN_PROVIDER_ID }), {
-    pythonPath: process.execPath, workerPath: import.meta.filename, spawnImpl: fakeSpawn, idleUnloadMs: 0,
+    pythonPath: process.execPath, workerPath: import.meta.filename, spawnImpl, idleUnloadMs: 0,
   })
   const ctx = {
     on() {},
@@ -227,7 +244,7 @@ test('qwen3-asr-local streams partial transcripts during speech and finishes via
   const id = voice.begin()
   const live = { appName: 'Feishu', pid: 42, isDshFrontmost: false, isEditableText: true }
   voice.pushChunk(id, Buffer.alloc(19200), live)
-  await new Promise(r => setTimeout(r, 30))
+  await tick()
   assert.deepEqual(partials, [{ captureId: id, text: '明天三点不对' }])
 
   await voice.submitAudioBuffer(id, Buffer.alloc(24000), 'pcm', live, (text, pid) => pasted.push({ text, pid }), Buffer.alloc(4800))

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { appCategory, dictate, privateContext, recognitionContext, repolishText } from '../lib/dictation.js'
+import { appCategory, dictate, polishClause, privateContext, recognitionContext, repolishText } from '../lib/dictation.js'
 import { buildContextPrompt, CUSTOM_PROVIDER_ID, QWEN_PROVIDER_ID } from '../lib/stt-providers.js'
 import { defaults } from '../lib/settings.js'
 
@@ -21,6 +21,7 @@ function model(output) {
 
 const run = (ctx, spoken, live = {}, settings = defaults) =>
   dictate(ctx, spoken, privateContext(live, settings.screenContext), settings, new AbortController().signal)
+const failedRewrite = { text: '', mode: 'rewrite', failed: true }
 
 test('app-aware polish uses Flash with reasoning off, includes live context and resolves self-corrections', async () => {
   for (const [category, pattern, apps] of [
@@ -65,21 +66,102 @@ test('rewrite instructions replace only selected content; plain speech replaces 
 test('rejects added commentary, preambles, empty or disproportionate replies', async () => {
   for (const output of ['', '好的，这是翻译结果：Hello', 'Here is the result: Hello', 'Sure, okay', 'x'.repeat(90)]) {
     assert.equal((await run(model(output), '你好')).text, '你好')
-    assert.equal((await run(model(output), '翻译成英文', { selectedText: '你好' })).text, '翻译成英文')
+    for (const selectionDirect of [false, true]) {
+      assert.deepEqual(await dictate(model(output), '翻译成英文', { selectedText: '你好' }, defaults,
+        new AbortController().signal, {}, { selectionDirect }), failedRewrite)
+    }
   }
 })
 
-test('raw fallback includes missing/offline LLM and exact deadlines even when prepareCall ignores abort', async t => {
+test('truncated selections never reach the model or in-place replacement', async () => {
+  const ctx = model('partial')
+  const live = privateContext({ selectedText: '前半段', selectionTruncated: true })
+  for (const selectionDirect of [false, true]) {
+    assert.deepEqual(await dictate(ctx, '润色', live, defaults, new AbortController().signal, {}, { selectionDirect }),
+      { ...failedRewrite, truncated: true })
+  }
+  assert.deepEqual(await run(ctx, '普通听写', live), { ...failedRewrite, truncated: true })
+  assert.equal(ctx.calls.length, 0)
+})
+
+test('offline or stalled models preserve rewrites and use length-aware dictation deadlines', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   for (const llm of [undefined, { prepareCall() { throw new Error('offline') } }]) {
     assert.equal((await run({ get: () => llm }, 'raw')).text, 'raw')
+    assert.deepEqual(await run({ get: () => llm }, '翻译成英文', { selectedText: '旧' }), failedRewrite)
   }
-  for (const [spoken, deadline] of [['明天见', 2400], ['翻译成英文', 4000]]) {
+  for (const [spoken, deadline, options = {}, selectedText = '旧'] of [
+    ['明天见', 2600], ['嗯'.repeat(120), 5560], ['嗯'.repeat(500), 8500],
+    ['翻译成英文', 4000], ['翻译成英文', 8000, { selectionDirect: true }],
+    ['翻译成英文', 12000, {}, '旧'.repeat(500)], ['嗯'.repeat(200), 7800, { directive: '英文' }],
+  ]) {
     let signal
-    const result = run({ get: () => ({ prepareCall(route, s) { signal = s; return new Promise(() => {}) } }) }, spoken, { selectedText: '旧' })
+    const ctx = { get: () => ({ prepareCall(route, s) { signal = s; return new Promise(() => {}) } }) }
+    const result = dictate(ctx, spoken, { selectedText }, defaults, new AbortController().signal, {}, options)
     t.mock.timers.tick(deadline - 1); assert.equal(signal.aborted, false)
     t.mock.timers.tick(1); assert.equal(signal.aborted, true)
-    assert.equal((await result).text, spoken)
+    assert.deepEqual(await result, spoken === '翻译成英文' ? failedRewrite : { text: spoken, mode: 'dictation' })
+  }
+})
+
+test('only delta-only streams may omit a terminal stop; incomplete rewrites fail closed', async () => {
+  const delta = { type: 'text-delta', text: 'Hello' }
+  const block = { type: 'block-end', block: { type: 'text', text: 'Hello' } }
+  const stop = { type: 'finish', reason: { kind: 'stop' } }
+  const rewrite = chunks => run({ get: () => ({ prepareCall: () => ({ stream: () => chunks }) }) },
+    '翻译成英文', { selectedText: '你好' })
+  for (const chunks of [[delta], [delta, stop], [block, stop]]) {
+    assert.deepEqual(await rewrite(chunks), { text: 'Hello', mode: 'rewrite' })
+  }
+  for (const chunks of [[delta, block], [delta, { type: 'finish' }], [delta, { type: 'finish', reason: { kind: 'length' } }],
+    [delta, stop, delta], [delta, { type: 'error' }, stop]]) {
+    assert.deepEqual(await rewrite(chunks), failedRewrite)
+  }
+})
+
+test('clause polish uses the committed tail only as context and applies the same style, model and memory', async () => {
+  const ctx = model('“请检查 Qwen3 的缓存”')
+  const memory = { recentHistory: ['昨天的记录'], personalTerms: ['Qwen3'], knownFixes: ['缓存'] }
+  const live = privateContext({ appName: 'Zed', selectedText: '不要改写', surroundingText: '项目' })
+  const settings = { ...defaults, polishLevel: 'faithful', customPolishPrompt: '中英文间留空格', polishModel: 'test/fast' }
+  const committedPrefix = '不可见部分' + '上下文'.repeat(60)
+  const clause = '嗯请检查Qwen3的缓存'
+  const text = await polishClause(ctx, clause, live, settings, new AbortController().signal, memory, { committedPrefix })
+  assert.equal(text, '请检查 Qwen3 的缓存')
+  const [call] = ctx.calls
+  assert.equal(call.route.model, 'fast')
+  assert.equal(call.reasoningEffort, 'off')
+  assert.match(call.system, /绝不概括.*\n.*标识符.*\n.*中英文间留空格.*\n.*只读前文/)
+  assert.deepEqual(call.payload, {
+    spoken: clause, committedPrefix: committedPrefix.slice(-180), appName: 'Zed', surroundingText: '项目', screenLines: [], ...memory,
+  })
+})
+
+test('self-correction revises the full committed text, not just its continuity window', async () => {
+  const before = '保留这些细节。'.repeat(30)
+  const committedPrefix = before + '明天三点见。'
+  const ctx = model(before + '明天四点见。')
+  const text = await polishClause(ctx, '不对，四点', {}, defaults, new AbortController().signal, {},
+    { committedPrefix, isCorrection: true })
+  assert.equal(text, before + '明天四点见。')
+  assert.equal(ctx.calls[0].payload.spoken, committedPrefix + '不对，四点')
+  assert.match(ctx.calls[0].system, /完整合并/)
+})
+
+test('clause polish returns null for failures, prefix echoes and deadline expiry, not raw speech', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const signal = new AbortController().signal
+  for (const ctx of [model(''), model('好的，明天见'), model('前文。明天见'), { get: () => undefined },
+    { get: () => ({ prepareCall() { throw new Error('offline') } }) }]) {
+    assert.equal(await polishClause(ctx, '明天见', {}, defaults, signal, {}, { committedPrefix: '前文。' }), null)
+  }
+  for (const [clause, deadline] of [['明天见', 1875], ['啊'.repeat(120), 4500]]) {
+    let combined
+    const ctx = { get: () => ({ prepareCall(_, s) { combined = s; return new Promise(() => {}) } }) }
+    const result = polishClause(ctx, clause, {}, defaults, signal)
+    t.mock.timers.tick(deadline - 1); assert.equal(combined.aborted, false)
+    t.mock.timers.tick(1); assert.equal(combined.aborted, true)
+    assert.equal(await result, null)
   }
 })
 

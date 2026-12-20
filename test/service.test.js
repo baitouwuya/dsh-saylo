@@ -6,9 +6,9 @@ import { Readable } from 'node:stream'
 import { apply } from '../lib/service.js'
 import { apply as installSettings, defaults, defaultSettingsForPlatform, validateSettings } from '../lib/settings.js'
 
-function host(transcript = 'test') {
-  const services = {}, effects = [], prompts = [], listeners = {}, agents = new Map(), emitted = []
-  const entry = { options: { id: 'voice-enhance-settings', config: { sttProvider: 'auto' } } }
+function host(transcript = 'test', { speechToText, replaceDshStt = false } = {}) {
+  const services = { speechToText }, effects = [], prompts = [], listeners = {}, agents = new Map(), emitted = []
+  const entry = { options: { id: 'voice-enhance-settings', config: { sttProvider: 'auto', replaceDshStt } } }
   const agent = { id: 'A', ctx: {}, status: 'idle', inbox: { nextStep: [], nextTurn: [] },
     session: { seq: 0, readEvents: async () => [] } }
   const ctx = {
@@ -23,13 +23,14 @@ function host(transcript = 'test') {
       cancel() { agent.status = 'idle' },
     },
     speechController: {
-      catalog: () => ({ providers: [{ id: 'sensevoice-local', preparation: { phase: 'ready' } }], maxAudioBytes: 64 }),
+      catalog: () => ({ providers: [{ id: 'sensevoice-local', preparation: { phase: 'ready' } }], maxAudioBytes: 64,
+        selection: { preference: speechToText?.preference, providerId: speechToText?.preference } }),
       transcribe: async () => ({ text: transcript }),
     },
     webServer: { register(route) { services.route = route; return () => { delete services.route } } },
   }
   agents.set(agent.id, agent)
-  installSettings(ctx, { sttProvider: 'auto' })
+  installSettings(ctx, entry.options.config)
   apply(ctx)
   async function request(data, opts = {}) {
     const req = Readable.from([Buffer.isBuffer(data) ? data : Buffer.from(JSON.stringify(data ?? {}))])
@@ -40,7 +41,8 @@ function host(transcript = 'test') {
     await services.route.handler(req, res, { principal: { kind: opts.role ?? 'owner' } })
     return res
   }
-  return { request, services, agent, prompts, entry, emitted, dispose: () => effects.reverse().forEach(fn => fn()) }
+  return { request, services, agent, prompts, entry, emitted, speechController: ctx.speechController,
+    dispose: () => Promise.all(effects.reverse().map(fn => fn())) }
 }
 
 test('settings reject invalid types, unknown providers and unknown fields before persistence', () => {
@@ -89,7 +91,7 @@ test('WAV upload, native PCM and Stop use the same coordinator; disabling invali
   assert.deepEqual(updates.map(s => s.state), ['listening', 'transcribing', 'executing', 'listening',
     'transcribing', 'steering', 'idle', 'listening', 'idle'])
   assert.equal(updates[2].lastTranscript, 'test')
-  const controls = emitted.filter(([name]) => name !== 'voice-enhance/status')
+  const controls = emitted.filter(([name]) => !['voice-enhance/status', 'voice-enhance/history'].includes(name))
   assert.deepEqual(controls.map(e => e[0]), ['voice-enhance/ready', 'voice-enhance/before-steer', 'voice-enhance/stop', 'voice-enhance/settings'])
   assert.equal(controls[3][1].enabled, false)
   assert.equal(spawn.mock.callCount(), 0)
@@ -127,7 +129,7 @@ test('the owner focus stream opens only the pinned session and detaches on close
   services.voiceEnhance.focusSession()
   res.emit('close')
   services.voiceEnhance.focusSession()
-  assert.deepEqual(frames, ['data: "A"\n\n'])
+  assert.deepEqual(frames, ['event: config\ndata: {"enabled":true,"replaceDshStt":false}\n\n', 'data: "A"\n\n'])
   dispose()
 })
 
@@ -152,7 +154,7 @@ test('emergency Stop prevents a reviewed transcript from being queued after a pe
 
 test('voice IME settings validate bindings, privacy fields and gracefully ignore legacy routing keys', () => {
   assert.deepEqual(validateSettings({}), {
-    ...defaults, pttHotkey: 'f5', triggerMode: 'toggle', holdDirective: true, cancelEmptyDirective: true, historyHotkey: 'double_f5',
+    ...defaults, triggerMode: 'toggle', holdDirective: true, cancelEmptyDirective: true,
     screenContext: true, dictationPolish: true, selectionRewrite: true,
   })
   // Legacy keys from older cordis.patch.yml files are silently ignored on upgrade.
@@ -273,44 +275,129 @@ test('voiceEnhance exposes generic registerHotkey API with validation and clean 
 })
 
 test('replaceDshStt registers voice-enhance-stt, switches DSH default STT, restores on off and lists LLM models', async () => {
-  const { services, dispose } = host()
   const registered = [], configured = []
-  let activePref = 'sensevoice-local'
-  services.speechToText = {
+  const speechToText = {
+    preference: 'sensevoice-local',
     register(provider) { registered.push(provider); return () => {} },
-    async configure(patch) { configured.push(patch); activePref = patch.providerId },
+    async configure(patch) { configured.push(patch); this.preference = patch.providerId },
   }
+  const { services, dispose } = host('test', { speechToText })
   services.llm = {
     listProviders: () => [{ id: 'google', displayName: 'Gemini' }],
     listModels: async () => [{ provider: 'google', id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' }],
   }
-  // Re-apply service with speechToText and llm present
-  dispose()
-  const ctx2 = (() => {
-    const map = { ...services }
-    const effects = []
-    const entry = { options: { id: 'voice-enhance-settings', config: {} } }
-    const ctx = {
-      emit() {}, provide(k, v) { map[k] = v }, get: k => map[k], on() {}, effect(fn) { effects.push(fn()) },
-      agents: new Map(),
-      configEditor: { entries: () => [entry], async edit(row, change) { row.options.config = change(row.options.config); installSettings(ctx, row.options.config) } },
-      sessionController: { async prompt() {}, cancel() {} },
-      speechController: { catalog: () => ({ providers: [{ id: 'sensevoice-local', preparation: { phase: 'ready' } }], selection: { preference: activePref, providerId: activePref }, maxAudioBytes: 64 }), transcribe: async () => ({ text: 'ok' }) },
-      webServer: { register: () => () => {} },
-    }
-    installSettings(ctx, {})
-    apply(ctx)
-    return { map, dispose: () => effects.reverse().forEach(fn => fn()) }
-  })()
-
   assert.ok(registered.some(p => p.info.id === 'voice-enhance-stt'))
-  const status = await ctx2.map.voiceEnhance.getStatus()
+  const status = await services.voiceEnhance.getStatus()
   assert.deepEqual(status.availableModels, [{ value: 'google/gemini-3.8-flash', label: 'Gemini 3.8 Flash (Gemini)' }])
 
-  await ctx2.map.voiceEnhance.configure({ replaceDshStt: true })
+  await services.voiceEnhance.configure({ replaceDshStt: true })
   assert.deepEqual(configured.at(-1), { providerId: 'voice-enhance-stt' })
 
-  await ctx2.map.voiceEnhance.configure({ replaceDshStt: false })
+  await services.voiceEnhance.configure({ replaceDshStt: false })
   assert.deepEqual(configured.at(-1), { providerId: 'sensevoice-local' })
-  ctx2.dispose()
+  await dispose()
+})
+
+test('overlapping HMR owners preserve the original STT preference; disable/dispose respect later host edits', async () => {
+  const speechToText = {
+    preference: 'sensevoice-local',
+    register() { return () => {} },
+    async configure({ providerId }) { this.preference = providerId },
+  }
+  const first = host('test', { speechToText })
+  await first.services.voiceEnhance.configure({ replaceDshStt: true })
+  const second = host('test', { speechToText, replaceDshStt: true })
+  await first.dispose()
+  assert.equal(speechToText.preference, 'voice-enhance-stt')
+  await second.services.voiceEnhance.configure({ enabled: false })
+  assert.equal(speechToText.preference, 'sensevoice-local')
+  await second.services.voiceEnhance.configure({ enabled: true })
+  assert.equal(speechToText.preference, 'voice-enhance-stt')
+  await second.dispose()
+  assert.equal(speechToText.preference, 'sensevoice-local')
+  const third = host('test', { speechToText })
+  await third.services.voiceEnhance.configure({ replaceDshStt: true })
+  speechToText.preference = 'deepseek-asr'
+  await third.dispose()
+  assert.equal(speechToText.preference, 'deepseek-asr')
+})
+
+test('Composer and native PTT reserve one recognition owner through finish, including late cancelled results', async () => {
+  const { services, speechController, dispose } = host()
+  const c = services.voiceEnhance
+  const gate = Promise.withResolvers()
+  speechController.transcribe = () => gate.promise
+  const hold = () => c.beginWidgetCapture(undefined, 'dictation')
+  const first = hold()
+  assert.throws(c.composerStart, /already active/)
+  const submitting = c.submitAudioBuffer(first, Buffer.alloc(2), 'pcm', {}, assert.fail)
+  assert.throws(c.composerStart, /already active/)
+  c.setHelperState('idle', first)
+  const { streamId } = c.composerStart()
+  assert.throws(c.composerStart, /already active/)
+  assert.throws(hold, /already active/)
+  const finishing = c.composerFinish(streamId, 'AQI=')
+  assert.throws(c.composerStart, /already active/)
+  assert.throws(hold, /already active/)
+  await assert.rejects(c.composerChunk(streamId, 'AQI='), /expired/)
+  c.composerCancel(streamId)
+  const next = c.composerStart()
+  gate.resolve({ text: 'too late' })
+  await submitting
+  await assert.rejects(finishing, { name: 'AbortError' })
+  assert.deepEqual(c.historyItems(), [])
+  assert.throws(hold, /already active/)
+  c.composerCancel(next.streamId)
+  c.setHelperState('idle', hold())
+  await dispose()
+})
+
+test('Composer limits the sum of chunks and tail to 120s and releases the slot on overflow', async () => {
+  const { services, dispose } = host()
+  const c = services.voiceEnhance
+  await c.configure({ noiseSuppression: false, autoVoiceprint: false })
+  const tenSeconds = Buffer.alloc(320000).toString('base64')
+  for (const finish of [true, false]) {
+    const { streamId } = c.composerStart()
+    for (let i = 0; i < 12; i++) await c.composerChunk(streamId, tenSeconds)
+    await assert.rejects((finish ? c.composerFinish : c.composerChunk)(streamId, 'AQI='), /120 seconds/)
+  }
+  const { streamId } = c.composerStart()
+  await c.configure({ enabled: false })
+  await assert.rejects(c.composerFinish(streamId, 'AQI='), /expired/)
+  await dispose()
+})
+
+test('one replacement pass for dictation, agent and Composer; every history mutation and clear broadcasts', async () => {
+  const { services, emitted, speechController, dispose } = host('王')
+  const c = services.voiceEnhance
+  c.addReplacement('王', '王先生')
+  c.pin('A')
+  await c.configure({ noiseSuppression: false, autoVoiceprint: false })
+  const pasted = []
+  await c.submitAudioBuffer(c.beginWidgetCapture(undefined, 'dictation'), Buffer.alloc(2), 'pcm', {}, text => pasted.push(text))
+  assert.deepEqual(pasted, ['王先生'])
+  await c.submitAudioBuffer(c.beginWidgetCapture(undefined, 'agent'), Buffer.alloc(2), 'pcm')
+  assert.equal(c.liveStatus().lastTranscript, '王先生')
+  speechController.transcribe = async ({ audioBase64 }) => {
+    assert.deepEqual(Buffer.from(audioBase64, 'base64').subarray(44), Buffer.from([1, 2, 3, 4]))
+    return { text: '王' }
+  }
+  const { streamId } = c.composerStart()
+  await c.composerChunk(streamId, 'AQI=')
+  assert.deepEqual(await c.composerFinish(streamId, 'AwQ='), { text: '王先生', filtered: null })
+  c.clearHistory()
+  c.clearMemory()
+  const updates = emitted.filter(([event]) => event === 'voice-enhance/history').map(([, items]) => items)
+  assert.deepEqual(updates.map(items => items.length), [1, 2, 3, 0, 0])
+  await dispose()
+})
+
+test('HTTP actions serialize resolved installer cancellation and lexicon sync results', async () => {
+  const { services, request, dispose } = host()
+  services.voiceEnhance.cancelInstallQwen = async () => ({ phase: 'cancelled' })
+  services.voiceEnhance.syncImeLexicon = async () => ({ count: 12 })
+  assert.deepEqual((await request({ action: 'cancel_install_qwen' })).data, { qwen: { phase: 'cancelled' } })
+  assert.deepEqual((await request({ action: 'sync_ime_lexicon' })).data, { imeSync: { count: 12 } })
+  await dispose()
 })

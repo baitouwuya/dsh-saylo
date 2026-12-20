@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { setImmediate as tick } from 'node:timers/promises'
 import { createAsrCorrector } from '../lib/asr-correct.js'
+import { createWorker } from '../lib/ndjson-worker.js'
+import { makeFakeWorker } from './fixtures/audio-worker.js'
 import { decision } from '../lib/approval-decision.js'
 import { buildContextPrompt, QWEN_PROVIDER_ID, CUSTOM_PROVIDER_ID } from '../lib/stt-providers.js'
 import { createVoice } from '../lib/voice.js'
@@ -118,6 +121,64 @@ test('ASR corrector falls back silently on timeout, hallucination or disabled se
   assert.equal(called, 0)
 })
 
+test('ASR correction rejects multiline answers instead of taking the first line', async () => {
+  let text
+  const ctx = mockCtx({
+    isModelInCatalog: () => true,
+    prepareCall: () => ({ stream: () => [{ type: 'text-delta', text }, { type: 'finish', reason: { kind: 'stop' } }] }),
+  })
+  const corrector = createAsrCorrector(ctx, () => defaults)
+  for (const separator of ['\n', '\r\n', '\r', '\u2028', '\u2029']) {
+    text = `打开飞书${separator}说明`
+    assert.equal(await corrector.correct({}, '打开非书'), '打开非书')
+  }
+  text = '  “打开飞书”\n'
+  assert.equal(await corrector.correct({}, '打开非书'), '打开飞书')
+})
+
+test('one ASR deadline covers catalog, session and completion even if they ignore cancellation', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const stall of ['catalog', 'session', 'model']) {
+    const catalog = Promise.withResolvers(), session = Promise.withResolvers()
+    let modelSignal
+    const ctx = mockCtx({
+      isModelInCatalog: () => catalog.promise,
+      prepareCall(_, signal) { modelSignal = signal; return new Promise(() => {}) },
+    })
+    const corrector = createAsrCorrector(ctx, () => defaults, { timeoutMs: 100 })
+    const agent = { session: { readEvents: () => session.promise } }
+    const result = corrector.correct(agent, '打开非书')
+    t.mock.timers.tick(40)
+    if (stall !== 'catalog') catalog.resolve(true)
+    await tick()
+    t.mock.timers.tick(40)
+    if (stall === 'model') session.resolve([])
+    await tick()
+    if (stall === 'model') assert.equal(modelSignal.aborted, false)
+    t.mock.timers.tick(20)
+    assert.equal(await result, '打开非书')
+    catalog.resolve(true)
+    session.resolve([{ type: 'session/title', data: { title: 'too late' } }])
+    await tick()
+    assert.equal(modelSignal?.aborted, stall === 'model' ? true : undefined)
+    assert.deepEqual(corrector.contextFor(agent), {})
+  }
+})
+
+test('external ASR cancellation propagates during route lookup without a cooldown', async () => {
+  let attempts = 0
+  const ctx = mockCtx({
+    isModelInCatalog: () => ++attempts === 1 ? new Promise(() => {}) : true,
+    prepareCall: () => ({ stream: () => [{ type: 'text-delta', text: '打开飞书' }] }),
+  })
+  const corrector = createAsrCorrector(ctx, () => defaults)
+  const controller = new AbortController()
+  const result = corrector.correct({}, '打开非书', controller.signal)
+  controller.abort(new Error('discarded'))
+  await assert.rejects(result, /discarded/)
+  assert.equal(await corrector.correct({}, '打开非书'), '打开飞书')
+})
+
 test('ASR corrector circuit-breaks after operational error and skips LLM during cooldown', async () => {
   let calls = 0
   const failingLlm = {
@@ -232,4 +293,178 @@ test('coding session events feed local hotwords and correction without CUA or cr
   assert.deepEqual(payload, { raw: 'Run V test', ...context })
   ctx.emit('tools/result', { agent, name: 'cua_run_plan' }, { value: { ocr: [{ text: 'Rebuild' }] } })
   assert.match(buildContextPrompt(corrector.contextFor(agent), QWEN_PROVIDER_ID), /UI: Rebuild/)
+})
+
+function asrWorker(handler, { ready, exitDelayMs } = {}) {
+  const fake = makeFakeWorker(handler, ready, { exitDelayMs })
+  const worker = createWorker({}, { name: 'ASR', command: 'asr', available: () => true, spawnImpl: fake.spawnImpl })
+  return { worker, ...fake }
+}
+
+test('worker timeout rejects immediately but new requests and streams wait for physical exit', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { worker, starts, sent } = asrWorker(msg => msg.cmd === 'hang' ? new Promise(() => {}) : {}, { exitDelayMs: 50 })
+  const oldStream = worker.openStream({})
+  const timedOut = assert.rejects(worker.send('hang', {}, 10), /hang timed out/)
+  await tick()
+  t.mock.timers.tick(10)
+  await timedOut
+  assert.equal(starts[0].child.killed, true)
+  assert.equal(worker.running, true)
+  assert.equal(worker.idle, false)
+  const next = worker.send('ping')
+  const stream = worker.openStream({})
+  const finish = stream.finish(Buffer.from([1]))
+  const controller = new AbortController()
+  const cancelled = worker.send('cancelled', {}, 10, controller.signal)
+  controller.abort()
+  await assert.rejects(cancelled, { name: 'AbortError' })
+  t.mock.timers.tick(49)
+  await tick()
+  assert.equal(starts.length, 1)
+  t.mock.timers.tick(1)
+  await Promise.all([next, finish])
+  assert.equal(starts.length, 2)
+  await assert.rejects(oldStream.finish(), /timed out/)
+  assert.deepEqual(sent.map(msg => msg.cmd), ['stream_start', 'hang', 'ping', 'stream_start', 'stream_finish'])
+  assert.equal(sent.at(-1).streamId, stream.id)
+  let disposals = 0
+  const done = Promise.all([worker.dispose(), worker.dispose()].map(p => p.then(() => disposals++)))
+  t.mock.timers.tick(49)
+  await tick()
+  assert.equal(disposals, 0)
+  t.mock.timers.tick(1)
+  await done
+  assert.equal(worker.running, false)
+})
+
+test('retirement escalates SIGTERM to SIGKILL and dispose waits for the child', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { worker, starts } = asrWorker(() => ({}), { exitDelayMs: 5000 })
+  await worker.send('ping')
+  const { child } = starts[0]
+  const kill = t.mock.method(child, 'kill')
+  child.stdout.write('{broken\n')
+  const done = worker.dispose()
+  t.mock.timers.tick(999)
+  assert.equal(worker.running, true)
+  assert.deepEqual(kill.mock.calls.map(call => call.arguments[0]), ['SIGTERM'])
+  t.mock.timers.tick(1)
+  await done
+  assert.deepEqual(kill.mock.calls.map(call => call.arguments[0]), ['SIGTERM', 'SIGKILL'])
+  assert.equal(worker.running, false)
+})
+
+test('a startup error waits for close even when there is no exit event', async t => {
+  const { worker, starts } = asrWorker(() => ({}), { ready: new Promise(() => {}) })
+  const boot = worker.send('ping')
+  const { child } = starts[0]
+  t.mock.method(child, 'kill', () => false)
+  child.emit('error', new Error('spawn failed'))
+  await assert.rejects(boot, /spawn failed/)
+  let disposed = false
+  const done = worker.dispose().then(() => { disposed = true })
+  await tick()
+  assert.equal(disposed, false)
+  child.emit('close', 1, null)
+  await done
+  assert.equal(worker.running, false)
+})
+
+test('worker rejects overlong fragmented NDJSON before a newline and decodes split UTF-8 frames', async () => {
+  const { worker, starts, sent } = asrWorker(() => new Promise(() => {}))
+  const first = worker.send('first')
+  const second = worker.send('second')
+  await tick()
+  const { stdout } = starts[0].child
+  const reply = Buffer.from(`\r\n${JSON.stringify({ id: sent[0].id, ok: true, text: '你好' })}\r\n`)
+  const split = reply.indexOf('你') + 1
+  stdout.write(reply.subarray(0, split))
+  stdout.write(reply.subarray(split))
+  assert.equal((await first).text, '你好')
+  const block = Buffer.alloc(1024 * 1024, 65)
+  for (let i = 0; i < 17; i++) stdout.write(block)
+  await assert.rejects(second, /frame too large/)
+  assert.equal(worker.running, false)
+  await worker.dispose()
+})
+
+test('stdin backpressure gates concurrent writes and closing the pipe rejects pending requests', async () => {
+  const { worker, starts, sent } = asrWorker(() => ({}))
+  await worker.send('ping')
+  const { stdin } = starts[0].child
+  stdin.pause()
+  const large = worker.send('large', { data: 'x'.repeat(2 * stdin.writableHighWaterMark) })
+  await tick()
+  assert.equal(stdin.writableNeedDrain, true)
+  const buffered = stdin.writableLength
+  const next = worker.send('next')
+  await tick()
+  assert.equal(stdin.writableLength, buffered)
+  stdin.resume()
+  await Promise.all([large, next])
+  assert.deepEqual(sent.map(msg => msg.cmd), ['ping', 'large', 'next'])
+  stdin.pause()
+  const pending = worker.send('pending')
+  await tick()
+  stdin.destroy()
+  await assert.rejects(pending, /stdin closed/)
+  assert.equal(worker.running, false)
+  await worker.dispose()
+})
+
+test('finish merges only unsent ASR previews, preserving byte order and the in-flight consumer', async () => {
+  const reply = Promise.withResolvers(), consumed = Promise.withResolvers()
+  const { worker, sent } = asrWorker(msg => msg.cmd === 'stream_chunk' ? reply.promise : {})
+  const stream = worker.openStream({})
+  const pcm = [Buffer.from([1, 2]), Buffer.from([3, 4, 5, 6]), Buffer.from([7, 8]), Buffer.from([9, 10])]
+  const feeds = [stream.feed(pcm[0], () => consumed.promise)]
+  await tick()
+  feeds.push(stream.feed(pcm[1], assert.fail), stream.feed(pcm[2], assert.fail))
+  const finish = stream.finish(pcm[3])
+  assert.equal(stream.feed(Buffer.from([11]), assert.fail), undefined)
+  reply.resolve({ text: 'partial' })
+  await tick()
+  assert.deepEqual(sent.map(msg => msg.cmd), ['stream_start', 'stream_chunk'])
+  consumed.resolve()
+  await Promise.all([...feeds, finish])
+  assert.deepEqual(sent.map(msg => msg.cmd), ['stream_start', 'stream_chunk', 'stream_finish'])
+  assert.deepEqual(Buffer.concat(sent.slice(1).map(msg => Buffer.from(msg.pcmBase64, 'base64'))), Buffer.concat(pcm))
+  assert.deepEqual(Buffer.from(sent.at(-1).pcmBase64, 'base64'), Buffer.concat(pcm.slice(1)))
+  await worker.dispose()
+})
+
+test('a cold ASR backlog includes the unsent head and cannot absorb another stream', async () => {
+  const cold = Promise.withResolvers()
+  const { worker, sent } = asrWorker(() => ({}), { ready: cold.promise })
+  const first = worker.openStream({}), other = worker.openStream({})
+  for (const n of [1, 2, 3]) first.feed(Buffer.from([n, 0]), assert.fail)
+  other.feed(Buffer.from([5, 0]), () => {})
+  const done = Promise.all([first.finish(Buffer.from([4, 0])), other.finish()])
+  cold.resolve()
+  await done
+  const messages = sent.filter(msg => msg.streamId === first.id)
+  assert.deepEqual(messages.map(msg => msg.cmd), ['stream_start', 'stream_finish'])
+  assert.deepEqual(Buffer.from(messages[1].pcmBase64, 'base64'), Buffer.from([1, 0, 2, 0, 3, 0, 4, 0]))
+  assert.deepEqual(sent.filter(msg => msg.streamId === other.id).map(msg => msg.cmd), ['stream_start', 'stream_chunk', 'stream_finish'])
+  await worker.dispose()
+})
+
+test('a preview waiting on stdin drain still belongs to the final PCM payload', async () => {
+  const { worker, starts, sent } = asrWorker(() => ({}))
+  const stream = worker.openStream({})
+  await tick()
+  const { stdin } = starts[0].child
+  stdin.pause()
+  const large = worker.send('large', { data: 'x'.repeat(2 * stdin.writableHighWaterMark) })
+  stream.feed(Buffer.from([1, 0]), assert.fail)
+  await tick()
+  assert.equal(stdin.writableNeedDrain, true)
+  stream.feed(Buffer.from([2, 0]), assert.fail)
+  const finish = stream.finish()
+  stdin.resume()
+  await Promise.all([large, finish])
+  assert.deepEqual(sent.map(msg => msg.cmd), ['stream_start', 'large', 'stream_finish'])
+  assert.deepEqual(Buffer.from(sent.at(-1).pcmBase64, 'base64'), Buffer.from([1, 0, 2, 0]))
+  await worker.dispose()
 })

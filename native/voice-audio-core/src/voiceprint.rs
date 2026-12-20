@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
@@ -10,6 +12,25 @@ use uuid::Uuid;
 pub const DIM: usize = 192;
 pub const MAX_SAMPLES: usize = 24;
 pub const MODEL: &str = "campplus_zh_en.onnx";
+
+/// A turn clones the store's generation at admission. Manual profile changes
+/// invalidate earlier turns even if the file was absent both before and after.
+#[derive(Clone, Default)]
+pub struct ProfileGeneration {
+    captured: u64,
+    current: Rc<Cell<u64>>,
+}
+
+impl ProfileGeneration {
+    pub fn advance(&mut self) {
+        self.captured = self.current.get() + 1;
+        self.current.set(self.captured);
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.captured == self.current.get()
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,8 +125,12 @@ impl Voiceprint {
         Ok(vp)
     }
 
-    pub fn enroll(path: &Path, mut embedding: Vec<f32>, duration_sec: f64) -> Result<Self> {
-        let mut samples = Self::load(path)?.map(|vp| vp.samples).unwrap_or_default();
+    fn append(
+        path: &Path,
+        mut samples: Vec<Sample>,
+        mut embedding: Vec<f32>,
+        duration_sec: f64,
+    ) -> Result<Self> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
         round_embedding(&mut embedding);
         samples.push(Sample {
@@ -117,29 +142,31 @@ impl Voiceprint {
         Self::save_samples(path, samples)
     }
 
+    pub fn enroll(path: &Path, embedding: Vec<f32>, duration_sec: f64) -> Result<Self> {
+        let samples = Self::load(path)?.map(|vp| vp.samples).unwrap_or_default();
+        Self::append(path, samples, embedding, duration_sec)
+    }
+
     /// Continuously adapts the owner's voiceprint from real daily dictations (up to 24 diverse
     /// embeddings covering different rooms, microphones, volumes, and languages).
-    pub fn adapt(path: &Path, mut embedding: Vec<f32>, duration_sec: f64) -> Result<(Self, bool)> {
-        let existing = Self::load(path)?;
-        if let Some(ref vp) = existing {
+    pub fn adapt(path: &Path, embedding: Vec<f32>, duration_sec: f64) -> Result<(Self, bool)> {
+        let samples = if let Some(vp) = Self::load(path)? {
             let max_sim = vp.max_sample_cosine(&embedding);
             // Rapidly collect the first 8 samples; once mature, only absorb genuinely novel
             // acoustic variations so diverse environments are retained without drift.
-            let novelty_cap = if vp.samples.len() >= MAX_SAMPLES { 0.92 } else { 0.94 };
+            let novelty_cap = if vp.samples.len() >= MAX_SAMPLES {
+                0.92
+            } else {
+                0.94
+            };
             if vp.samples.len() >= 8 && max_sim >= novelty_cap {
-                return Ok((existing.unwrap(), false));
+                return Ok((vp, false));
             }
-        }
-        let mut samples = existing.map(|vp| vp.samples).unwrap_or_default();
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-        round_embedding(&mut embedding);
-        samples.push(Sample {
-            id: Uuid::new_v4().simple().to_string()[..10].to_owned(),
-            created_at: now,
-            duration_sec,
-            embedding,
-        });
-        Ok((Self::save_samples(path, samples)?, true))
+            vp.samples
+        } else {
+            vec![]
+        };
+        Ok((Self::append(path, samples, embedding, duration_sec)?, true))
     }
 
     pub fn max_sample_cosine(&self, unit: &[f32]) -> f32 {

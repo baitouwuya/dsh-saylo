@@ -23,7 +23,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from audio_filter import AudioFilterEngine, SAMPLE_RATE
+from audio_filter import AudioFilterEngine, FilterResult, SAMPLE_RATE
 
 
 def resolve_torch_model_id(model_id: str) -> str:
@@ -48,6 +48,25 @@ def extract_clean_hotwords(context: str) -> str:
             if terms:
                 return ", ".join(terms[:8])
     return ""
+
+
+def parse_prompt(msg: dict) -> tuple[str, str | None]:
+    context = str(msg.get("context") or "").strip()[:300]
+    language = msg.get("language")
+    return extract_clean_hotwords(context), language if language and language != "auto" else None
+
+
+def filter_summary(result: FilterResult) -> dict:
+    return {
+        "filtered": result.filtered,
+        "speakerScore": result.speaker_score,
+        "keptSegments": result.kept_segments,
+        "totalSegments": result.total_segments,
+        "allSegmentsKept": result.all_segments_kept,
+        "speechSeconds": result.speech_seconds,
+        "keptSpeechSeconds": result.speech_seconds,
+        "rejectedSpeechSeconds": result.rejected_speech_seconds,
+    }
 
 
 def join_transcript_parts(committed: str, current: str) -> str:
@@ -76,13 +95,18 @@ class TorchStreamState:
     language: str | None = None
     chunk_size_sec: float = 0.85
     max_window_sec: float = 22.0
-    chunks: list[np.ndarray] = field(default_factory=list)
+    window: np.ndarray = field(init=False)
     window_samples: int = 0
     last_infer_samples: int = 0
     committed_text: str = ""
     window_text: str = ""
     text: str = ""
     stable_text: str = ""
+
+    def __post_init__(self) -> None:
+        # A step can cross the rollover boundary before the next decode is due.
+        capacity = int(SAMPLE_RATE * (self.max_window_sec + self.chunk_size_sec))
+        self.window = np.empty(capacity, dtype=np.float32)
 
 
 class TorchQwenSession:
@@ -114,7 +138,6 @@ class TorchQwenSession:
         if pcm.size == 0:
             return SimpleNamespace(text="", language=None)
         audio = np.asarray(pcm, dtype=np.float32)
-        clean_ctx = extract_clean_hotwords(context)
         # Slice very long utterances into <=26s chunks so attention & max_new_tokens never saturate.
         max_chunk = int(SAMPLE_RATE * 26.0)
         if audio.size <= max_chunk:
@@ -128,8 +151,8 @@ class TorchQwenSession:
             if piece.size < int(SAMPLE_RATE * 0.08):
                 continue
             kwargs: dict = {"audio": (piece, SAMPLE_RATE), "language": language}
-            if self._accepts_context and clean_ctx:
-                kwargs["context"] = clean_ctx
+            if self._accepts_context:
+                kwargs["context"] = context
             with self._torch.inference_mode():
                 results = self._model.transcribe(**kwargs)
             first = results[0] if isinstance(results, (list, tuple)) and results else results
@@ -157,34 +180,36 @@ class TorchQwenSession:
         )
 
     def feed_audio(self, pcm: np.ndarray, state: TorchStreamState) -> TorchStreamState:
-        if pcm.size > 0:
-            chunk = np.asarray(pcm, dtype=np.float32)
-            state.chunks.append(chunk)
-            state.window_samples += int(chunk.size)
-            step = int(SAMPLE_RATE * state.chunk_size_sec)
-            max_win = int(SAMPLE_RATE * state.max_window_sec)
-            if state.window_samples >= int(SAMPLE_RATE * 0.35) and (state.window_samples - state.last_infer_samples) >= step:
-                full = np.concatenate(state.chunks)
-                res = self.transcribe(full, context="", language=state.language)
-                state.last_infer_samples = state.window_samples
-                if res.text:
-                    state.window_text = res.text
-                    state.text = join_transcript_parts(state.committed_text, state.window_text)
-                    state.stable_text = state.text
-                # Roll the active window at 22s so long monologues stay fast and never stall.
-                if state.window_samples >= max_win:
-                    state.committed_text = state.text
-                    carry_len = int(SAMPLE_RATE * 0.6)
-                    carry = full[-carry_len:] if full.size > carry_len else np.zeros(0, dtype=np.float32)
-                    state.chunks = [carry] if carry.size > 0 else []
-                    state.window_samples = int(carry.size)
-                    state.last_infer_samples = int(carry.size)
-                    state.window_text = ""
+        if not pcm.size:
+            return state
+        start = state.window_samples
+        end = start + pcm.size
+        if end <= state.window.size:
+            state.window[start:end] = pcm
+            state.window_samples = end
+            if end - state.last_infer_samples < int(SAMPLE_RATE * state.chunk_size_sec):
+                return state
+            full = state.window[:end]
+        else:
+            # An unusually large input already crosses both the step and rollover.
+            full = np.concatenate((state.window[:start], pcm))
+        res = self.transcribe(full, context="", language=state.language)
+        state.last_infer_samples = end
+        if res.text:
+            state.window_text = res.text
+            state.text = join_transcript_parts(state.committed_text, state.window_text)
+            state.stable_text = state.text
+        if end >= int(SAMPLE_RATE * state.max_window_sec):
+            state.committed_text = state.text
+            carry = int(SAMPLE_RATE * 0.6)
+            state.window[:carry] = full[-carry:]
+            state.window_samples = state.last_infer_samples = carry
+            state.window_text = ""
         return state
 
     def finish_streaming(self, state: TorchStreamState) -> TorchStreamState:
-        if state.window_samples > 0 and state.window_samples > state.last_infer_samples:
-            full = np.concatenate(state.chunks)
+        if state.window_samples > state.last_infer_samples:
+            full = state.window[:state.window_samples]
             res = self.transcribe(full, context="", language=state.language)
             state.last_infer_samples = state.window_samples
             state.window_text = res.text
@@ -248,9 +273,7 @@ class StreamEntry:
     asr_state: object
     context: str
     language: str | None
-    noise_suppression: bool
-    speaker_lock: bool
-    speaker_threshold: float
+    filter_options: dict
     denoiser_active: bool
     # Rust owns segmentation and verification for pre-filtered streams.
     chunks: list[np.ndarray] | None
@@ -269,6 +292,15 @@ def main() -> None:
     mlx_mod = None
     streams: dict[str, StreamEntry] = {}
 
+    def close_session() -> None:
+        nonlocal session, loaded_model
+        if streams:
+            raise RuntimeError("Cannot unload or switch models while a stream is active")
+        if session is not None and hasattr(session, "close"):
+            session.close()
+        session = None
+        loaded_model = None
+
     def ensure_session(model_id: str):
         nonlocal session, loaded_model, mlx_mod
         use_mlx = False
@@ -284,14 +316,7 @@ def main() -> None:
         if session is not None and loaded_model == effective_id:
             return session, 0.0
 
-        streams.clear()
-        if session is not None and hasattr(session, "close"):
-            try:
-                session.close()
-            except Exception:
-                pass
-        session = None
-        loaded_model = None
+        close_session()
 
         t0 = time.perf_counter()
         if use_mlx:
@@ -306,15 +331,18 @@ def main() -> None:
         loaded_model = effective_id
         return session, (time.perf_counter() - t0)
 
-    def parse_filter_opts(msg: dict) -> tuple[bool, bool, float]:
-        noise = bool(msg.get("noiseSuppression", True))
-        lock = bool(msg.get("speakerLock", False))
+    def parse_filter_opts(msg: dict) -> dict:
         try:
             thresh = float(msg.get("speakerThreshold", 0.45))
         except (TypeError, ValueError):
             thresh = 0.45
-        thresh = max(0.2, min(0.85, thresh))
-        return noise, lock, thresh
+        return {
+            "noise_suppression": bool(msg.get("noiseSuppression", True)),
+            "speaker_lock": bool(msg.get("speakerLock", False)),
+            "auto_voiceprint": bool(msg.get("autoVoiceprint", False)),
+            "speaker_threshold": max(0.2, min(0.85, thresh)),
+            "profile_generation": audio_filter.profile_generation,
+        }
 
     emit({"type": "ready", "pid": os.getpid()})
 
@@ -361,14 +389,7 @@ def main() -> None:
                 emit({"id": req_id, "ok": True})
                 break
             elif cmd == "unload":
-                streams.clear()
-                if session is not None and hasattr(session, "close"):
-                    try:
-                        session.close()
-                    except Exception:
-                        pass
-                session = None
-                loaded_model = None
+                close_session()
                 if mlx_mod is not None:
                     try:
                         mlx_mod.clear_cache()
@@ -392,23 +413,12 @@ def main() -> None:
                 if not isinstance(wav_b64, str) or not wav_b64:
                     raise ValueError("Missing wavBase64")
                 pcm, _ = decode_wav_16k_mono(base64.b64decode(wav_b64))
-                noise, lock, thresh = parse_filter_opts(msg)
                 t0 = time.perf_counter()
-                filtered = audio_filter.filter_pcm(
-                    pcm,
-                    already_denoised=False,
-                    noise_suppression=noise,
-                    speaker_lock=lock,
-                    speaker_threshold=thresh,
-                )
+                filtered = audio_filter.filter_pcm(pcm, **parse_filter_opts(msg))
                 payload: dict = {
                     "id": req_id,
                     "ok": True,
-                    "filtered": filtered.filtered,
-                    "speakerScore": filtered.speaker_score,
-                    "keptSegments": filtered.kept_segments,
-                    "totalSegments": filtered.total_segments,
-                    "speechSeconds": filtered.speech_seconds,
+                    **filter_summary(filtered),
                     "filterSeconds": round(time.perf_counter() - t0, 3),
                 }
                 if filtered.filtered is None and filtered.pcm.size > 0:
@@ -418,17 +428,20 @@ def main() -> None:
                 stream_id = str(msg.get("streamId") or "").strip()
                 if not stream_id:
                     raise ValueError("Missing streamId")
+                if stream_id in streams:
+                    raise ValueError("Stream already active for this streamId")
                 model_id = str(msg.get("model") or "mlx-community/Qwen3-ASR-1.7B-8bit").strip()
-                context = str(msg.get("context") or "").strip()[:300]
-                language = msg.get("language")
-                if not language or language == "auto":
-                    language = None
+                hotwords, language = parse_prompt(msg)
                 chunk_sec = float(msg.get("chunkSizeSec") or 1.0)
-                noise, lock, thresh = parse_filter_opts(msg)
+                opts = parse_filter_opts(msg)
                 s, load_sec = ensure_session(model_id)
-                streams.clear()
                 already_filtered = msg.get("alreadyFiltered") is True
-                denoiser_active = not already_filtered and (noise or lock) and audio_filter.start_stream_denoiser()
+                denoise = not already_filtered and (
+                    opts["noise_suppression"] or opts["speaker_lock"] or opts["auto_voiceprint"]
+                )
+                if denoise and any(entry.denoiser_active for entry in streams.values()):
+                    raise RuntimeError("The online denoiser already belongs to an active stream")
+                denoiser_active = denoise and audio_filter.start_stream_denoiser()
                 # Keep live streaming context empty so Qwen3-ASR never echoes 'Apps:/Window:/UI:'
                 # metadata into partial captions or poisons prefix decoding on long monologues.
                 # Post-ASR LLM polish still receives the full app/screen/lexicon context.
@@ -444,11 +457,9 @@ def main() -> None:
                 asr_state = s.init_streaming(**stream_kwargs)
                 streams[stream_id] = StreamEntry(
                     asr_state=asr_state,
-                    context=context,
+                    context=hotwords,
                     language=language,
-                    noise_suppression=noise,
-                    speaker_lock=lock,
-                    speaker_threshold=thresh,
+                    filter_options=opts,
                     denoiser_active=denoiser_active,
                     chunks=None if already_filtered else [],
                 )
@@ -497,44 +508,24 @@ def main() -> None:
                     filtered = audio_filter.filter_pcm(
                         full_pcm,
                         already_denoised=entry.denoiser_active,
-                        noise_suppression=entry.noise_suppression,
-                        speaker_lock=entry.speaker_lock,
-                        speaker_threshold=entry.speaker_threshold,
+                        **entry.filter_options,
                     )
 
                 if filtered is not None and filtered.filtered is not None:
-                    emit({
-                        "id": req_id,
-                        "ok": True,
-                        "text": "",
-                        "filtered": filtered.filtered,
-                        "speakerScore": filtered.speaker_score,
-                        "inferenceSeconds": round(time.perf_counter() - t0, 3),
-                        "model": loaded_model,
-                    })
+                    result = None
                 elif filtered is None or filtered.all_segments_kept:
-                    state = session.finish_streaming(entry.asr_state)
-                    emit({
-                        "id": req_id,
-                        "ok": True,
-                        "text": str(getattr(state, "text", "") or "").strip(),
-                        "speakerScore": filtered.speaker_score if filtered is not None else None,
-                        "inferenceSeconds": round(time.perf_counter() - t0, 3),
-                        "model": loaded_model,
-                    })
+                    result = session.finish_streaming(entry.asr_state)
                 else:
                     # Mixed speaker turn: re-transcribe only the owner's verified speech segments.
                     result = session.transcribe(filtered.pcm, context=entry.context, language=entry.language)
-                    emit({
-                        "id": req_id,
-                        "ok": True,
-                        "text": str(getattr(result, "text", "") or "").strip(),
-                        "speakerScore": filtered.speaker_score,
-                        "keptSegments": filtered.kept_segments,
-                        "totalSegments": filtered.total_segments,
-                        "inferenceSeconds": round(time.perf_counter() - t0, 3),
-                        "model": loaded_model,
-                    })
+                emit({
+                    "id": req_id,
+                    "ok": True,
+                    "text": str(getattr(result, "text", "") or "").strip(),
+                    **(filter_summary(filtered) if filtered is not None else {"speakerScore": None}),
+                    "inferenceSeconds": round(time.perf_counter() - t0, 3),
+                    "model": loaded_model,
+                })
             elif cmd == "stream_cancel":
                 stream_id = str(msg.get("streamId") or "").strip()
                 streams.pop(stream_id, None)
@@ -545,18 +536,10 @@ def main() -> None:
                 if not isinstance(wav_b64, str) or not wav_b64:
                     raise ValueError("Missing wavBase64")
                 pcm, audio_sec = decode_wav_16k_mono(base64.b64decode(wav_b64))
-                context = str(msg.get("context") or "").strip()[:300]
-                language = msg.get("language")
-                if not language or language == "auto":
-                    language = None
-                noise, lock, thresh = parse_filter_opts(msg)
+                hotwords, language = parse_prompt(msg)
                 t0 = time.perf_counter()
                 filtered = None if msg.get("alreadyFiltered") is True else audio_filter.filter_pcm(
-                    pcm,
-                    already_denoised=False,
-                    noise_suppression=noise,
-                    speaker_lock=lock,
-                    speaker_threshold=thresh,
+                    pcm, **parse_filter_opts(msg)
                 )
                 if filtered is not None and filtered.filtered is not None:
                     emit({
@@ -575,7 +558,7 @@ def main() -> None:
                     t1 = time.perf_counter()
                     result = s.transcribe(
                         pcm if filtered is None else filtered.pcm,
-                        context=extract_clean_hotwords(context),
+                        context=hotwords,
                         language=language,
                     )
                     infer_sec = time.perf_counter() - t1

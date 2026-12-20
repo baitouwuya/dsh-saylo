@@ -4,7 +4,8 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cstdio>
+#include <cstring>
+#include <initializer_list>
 #include <string>
 
 namespace saylo {
@@ -17,6 +18,7 @@ struct WinContext {
     std::string selectedText;
     DWORD pid = 0;
     bool isEditableText = true;
+    bool selectionTruncated = false;
     bool isSecureField = false;
     bool isDshFrontmost = false;
 
@@ -39,6 +41,7 @@ struct WinContext {
         }
         if (!first) out += ",";
         out += std::string("\"isEditableText\":") + (isEditableText ? "true" : "false");
+        if (selectionTruncated) out += ",\"selectionTruncated\":true";
         if (isSecureField) out += ",\"isSecureField\":true";
         out += std::string(",\"isDshFrontmost\":") + (isDshFrontmost ? "true" : "false");
         out += "}";
@@ -46,7 +49,70 @@ struct WinContext {
     }
 };
 
+struct PasteResult {
+    bool ok;
+    std::string mode;
+    std::string error;
+};
+
 class WinClipboardAndContext {
+    // EmptyClipboard requires a real owner for subsequent SetClipboardData.
+    struct ClipboardLock {
+        bool open = false;
+        explicit ClipboardLock(HWND owner) {
+            for (int attempt = 0; attempt < 6; ++attempt) {
+                if (OpenClipboard(owner)) { open = true; break; }
+                Sleep(12);
+            }
+        }
+        ~ClipboardLock() { if (open) CloseClipboard(); }
+    };
+
+    static DWORD windowPid(HWND window) {
+        DWORD pid = 0;
+        if (window) GetWindowThreadProcessId(window, &pid);
+        return pid;
+    }
+
+    static bool readText(std::wstring &text) {
+        HANDLE data = GetClipboardData(CF_UNICODETEXT);
+        if (!data) return false;
+        const auto *ptr = static_cast<const wchar_t *>(GlobalLock(data));
+        if (!ptr) return false;
+        const auto *end = ptr + GlobalSize(data) / sizeof(wchar_t);
+        text.assign(ptr, std::find(ptr, end, L'\0'));
+        GlobalUnlock(data);
+        return true;
+    }
+
+    static bool writeData(UINT format, const void *data, size_t bytes) {
+        if (!format) return false;
+        HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (!mem) return false;
+        if (void *dst = GlobalLock(mem)) {
+            std::memcpy(dst, data, bytes);
+            GlobalUnlock(mem);
+            if ((format != CF_UNICODETEXT || EmptyClipboard()) && SetClipboardData(format, mem)) return true;
+        }
+        GlobalFree(mem); // ownership transfers only on success
+        return false;
+    }
+
+    static bool writeText(const std::wstring &text) {
+        return writeData(CF_UNICODETEXT, text.c_str(), (text.size() + 1) * sizeof(wchar_t));
+    }
+
+    static bool restoreText(const std::wstring &saved, bool wasEmpty, DWORD probeSequence) {
+        // The check and replacement run under the same clipboard lock.
+        if (!probeSequence || GetClipboardSequenceNumber() != probeSequence) return false;
+        if (wasEmpty) return EmptyClipboard() != FALSE;
+        if (!writeText(saved)) return false;
+        const DWORD yes = 1, no = 0;
+        return writeData(RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"), &yes, sizeof(yes)) &&
+               writeData(RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"), &no, sizeof(no)) &&
+               writeData(RegisterClipboardFormatW(L"CanUploadToCloudClipboard"), &no, sizeof(no));
+    }
+
 public:
     static std::string toLower(std::string s) {
         std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -65,70 +131,9 @@ public:
         return containsAny(low, {"windowsterminal", "wt.exe", "cmd.exe", "powershell", "pwsh", "mintty", "alacritty", "wezterm", "kitty", "conemu"});
     }
 
-    static std::string readClipboard() {
-        std::string out;
-        for (int attempt = 0; attempt < 5; ++attempt) {
-            if (OpenClipboard(nullptr)) {
-                if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
-                    if (const wchar_t *p = static_cast<const wchar_t *>(GlobalLock(h))) {
-                        out = wideToUtf8(std::wstring(p));
-                        GlobalUnlock(h);
-                    }
-                }
-                CloseClipboard();
-                return out;
-            }
-            Sleep(12);
-        }
-        return out;
-    }
-
-    // Writes UTF-16 text to Win32 clipboard. When `excludeHistory` is true, sets Windows 10/11
-    // official clipboard exclusion formats so Win+V history never records probe churn.
-    static bool copyToClipboard(const std::string &utf8, bool excludeHistory = false) {
-        const std::wstring wide = utf8ToWide(utf8);
-        for (int attempt = 0; attempt < 6; ++attempt) {
-            if (!OpenClipboard(nullptr)) {
-                Sleep(12);
-                continue;
-            }
-            EmptyClipboard();
-            const size_t bytes = (wide.size() + 1) * sizeof(wchar_t);
-            HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-            if (hMem) {
-                void *dst = GlobalLock(hMem);
-                if (dst) {
-                    memcpy(dst, wide.c_str(), bytes);
-                    GlobalUnlock(hMem);
-                    SetClipboardData(CF_UNICODETEXT, hMem);
-                } else {
-                    GlobalFree(hMem);
-                }
-            }
-            if (excludeHistory) {
-                static const UINT fmtExclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
-                static const UINT fmtHistory = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
-                static const UINT fmtCloud = RegisterClipboardFormatW(L"CanUploadToCloudClipboard");
-                auto setDword = [](UINT fmt, DWORD val) {
-                    if (!fmt) return;
-                    if (HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD))) {
-                        if (void *p = GlobalLock(g)) {
-                            *static_cast<DWORD *>(p) = val;
-                            GlobalUnlock(g);
-                            SetClipboardData(fmt, g);
-                        } else {
-                            GlobalFree(g);
-                        }
-                    }
-                };
-                setDword(fmtExclude, 1);
-                setDword(fmtHistory, 0);
-                setDword(fmtCloud, 0);
-            }
-            CloseClipboard();
-            return true;
-        }
-        return false;
+    static bool copyToClipboard(HWND owner, const std::string &text) {
+        ClipboardLock lock(owner);
+        return lock.open && writeText(utf8ToWide(text));
     }
 
     static bool sendKeyChord(WORD vkKey, bool withShift) {
@@ -219,41 +224,60 @@ public:
         return ctx;
     }
 
-    // Active non-destructive Ctrl+C selection probe (called ONLY on deliberate long-press >= 350ms).
-    static std::string probeActiveSelection(const std::string &appHint, bool isSecureField) {
-        if (isSecureField) return {};
-        const bool terminal = isTerminalApp(appHint);
-        const std::string saved = readClipboard();
-        char sentinelBuf[64];
-        std::snprintf(sentinelBuf, sizeof(sentinelBuf), "__dsh_saylo_probe_%llu__", static_cast<unsigned long long>(GetTickCount64()));
-        const std::string sentinel = sentinelBuf;
-        if (!copyToClipboard(sentinel, true)) return {};
-        Sleep(25);
+    static void probeActiveSelection(HWND owner, WinContext &ctx) {
+        if (ctx.isSecureField || !ctx.pid) return;
+        std::wstring saved;
+        bool wasEmpty;
+        DWORD before;
+        {
+            ClipboardLock lock(owner);
+            if (!lock.open) return;
+            wasEmpty = CountClipboardFormats() == 0;
+            if (!wasEmpty && !readText(saved)) return;
+            before = GetClipboardSequenceNumber();
+        }
+        // A sequence transition detects even a copy of identical text, without
+        // writing a sentinel over the user's clipboard when nothing is selected.
+        if (!before || windowPid(GetForegroundWindow()) != ctx.pid || GetClipboardSequenceNumber() != before ||
+            !sendKeyChord('C', isTerminalApp(ctx.appName))) return;
+        const auto deadline = GetTickCount64() + 65;
+        DWORD probeSequence;
+        do {
+            Sleep(5);
+            probeSequence = GetClipboardSequenceNumber();
+        } while (probeSequence == before && GetTickCount64() < deadline);
+        if (!probeSequence || probeSequence == before) return;
 
-        const bool sent = sendKeyChord('C', terminal);
-        std::string probed;
-        if (sent) {
-            Sleep(65);
-            const std::string after = readClipboard();
-            if (!after.empty() && after != sentinel) {
-                probed = after;
-            }
+        std::wstring selected;
+        {
+            ClipboardLock lock(owner);
+            if (!lock.open || GetClipboardSequenceNumber() != probeSequence ||
+                windowPid(GetClipboardOwner()) != ctx.pid || windowPid(GetForegroundWindow()) != ctx.pid ||
+                !readText(selected) || !restoreText(saved, wasEmpty, probeSequence)) return;
         }
-        if (!saved.empty()) {
-            copyToClipboard(saved, true);
-        } else if (OpenClipboard(nullptr)) {
-            EmptyClipboard();
-            CloseClipboard();
+        ctx.selectedText = wideToUtf8(selected);
+        constexpr size_t limit = 8000;
+        ctx.selectionTruncated = ctx.selectedText.size() > limit;
+        if (ctx.selectionTruncated) {
+            size_t end = limit;
+            while ((static_cast<unsigned char>(ctx.selectedText[end]) & 0xC0) == 0x80) --end;
+            ctx.selectedText.resize(end);
         }
-        if (probed.size() > 8000) probed.resize(8000);
-        return probed;
     }
 
-    static std::string pasteText(const std::string &text, const std::string &appHint = {}) {
-        copyToClipboard(text, false);
+    static PasteResult pasteText(HWND owner, const std::string &text, const WinContext &ctx, DWORD targetPid) {
+        DWORD sequence;
+        {
+            ClipboardLock lock(owner);
+            if (!lock.open || !writeText(utf8ToWide(text))) return {false, "failed", "写入剪贴板失败"};
+            sequence = GetClipboardSequenceNumber();
+        }
         Sleep(35);
-        const bool terminal = isTerminalApp(appHint);
-        return sendKeyChord('V', terminal) ? "pasted" : "clipboard";
+        if (!sequence || sequence != GetClipboardSequenceNumber()) return {false, "failed", "剪贴板内容已更改"};
+        const DWORD foreground = windowPid(GetForegroundWindow());
+        if (!targetPid || foreground != targetPid || (ctx.pid && targetPid != ctx.pid) ||
+            !sendKeyChord('V', isTerminalApp(ctx.appName))) return {true, "clipboard", {}};
+        return {true, "pasted", {}};
     }
 };
 

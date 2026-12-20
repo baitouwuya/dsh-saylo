@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { compareSemver, createUpdateChecker } from '../lib/update-checker.js'
 
 test('compareSemver orders major, minor, patch and prerelease versions accurately', () => {
@@ -162,4 +163,71 @@ test('applyUpdate protects local file: dev symlinks and migrates tarball install
   assert.equal(tarballCalls[0].spec, 'dsh-saylo@0.9.0')
   assert.equal(tarballChecker.status().updateState, 'applied')
   tarballChecker.dispose()
+})
+
+test('concurrent applyUpdate calls share the lock while listBundles is pending', async () => {
+  const inspection = Promise.withResolvers(), update = Promise.withResolvers()
+  let inspections = 0
+  const calls = [], listeners = new Set()
+  const checker = createUpdateChecker({
+    pluginManager: {
+      listBundles() { inspections++; return inspection.promise },
+      updateBundle(name, version, { requestId }) { calls.push({ version, requestId }); return update.promise },
+    },
+    on(event, fn) { listeners.add(fn); return () => listeners.delete(fn) },
+  }, () => ({}))
+  const first = checker.applyUpdate('1.0.0')
+  const second = checker.applyUpdate('2.0.0')
+  assert.equal(checker.status().updating, true)
+  assert.equal(inspections, 1)
+  inspection.resolve([{ name: 'dsh-saylo', installed: true, update: 'registry' }])
+  await Promise.all([first, second])
+  assert.deepEqual(calls.map(x => x.version), ['1.0.0'])
+  assert.equal(listeners.size, 2)
+  const [late] = listeners
+  checker.dispose()
+  assert.equal(listeners.size, 0)
+  late({ requestId: calls[0].requestId, step: 'late' })
+  update.resolve({ result: { application: 'applied' } })
+  await update.promise
+  assert.equal(checker.status().updateStep, '')
+  assert.equal(checker.status().updating, false)
+  assert.equal(checker.status().updateState, 'idle')
+})
+
+test('disposing during install inspection never launches an update', async () => {
+  const inspection = Promise.withResolvers()
+  let installs = 0
+  const checker = createUpdateChecker({ pluginManager: {
+    listBundles: () => inspection.promise,
+    installBundle() { installs++ },
+  } }, () => ({}))
+  const pending = checker.applyUpdate('1.0.0')
+  checker.dispose()
+  inspection.resolve([])
+  assert.equal((await pending).updating, false)
+  assert.equal(installs, 0)
+})
+
+test('cancelled inspections cannot change the next update or leave progress listeners behind', async () => {
+  const ctx = new EventEmitter(), gate = Promise.withResolvers(), change = Promise.withResolvers()
+  let requestId, inspections = 0
+  ctx.pluginManager = {
+    listBundles: () => inspections++ ? [] : gate.promise,
+    installBundle(spec, opts) { requestId = opts.requestId; return change.promise },
+  }
+  const checker = createUpdateChecker(ctx, () => ({}))
+  const first = checker.applyUpdate('1.0.0')
+  await checker.cancelUpdate()
+  await checker.applyUpdate('2.0.0')
+  gate.resolve([{ name: 'dsh-saylo', installed: true, source: 'file:/tmp/local' }])
+  await first
+  assert.equal(checker.status().installKind, 'unknown')
+  ctx.emit('plugin-manager/install-progress', { requestId, phase: 'installing' })
+  assert.equal(checker.status().updateStep, 'installing')
+  change.resolve({ application: 'applied' })
+  await change.promise
+  assert.deepEqual(ctx.eventNames(), [])
+  assert.equal(checker.status().updateState, 'applied')
+  checker.dispose()
 })

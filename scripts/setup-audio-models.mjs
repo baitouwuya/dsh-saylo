@@ -1,18 +1,9 @@
 #!/usr/bin/env node
 import { createWriteStream, existsSync, mkdirSync, unlinkSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { finished } from 'node:stream/promises'
-import { fileURLToPath } from 'node:url'
-
-const __dirname = dirname(fileURLToPath(import.meta.url))
-const pkgRoot = join(__dirname, '..')
-const inNodeModules = pkgRoot.split(/[\\/]/).includes('node_modules')
-const MODELS_DIR = resolve(
-  process.env.VOICE_ENHANCE_MODELS_DIR
-    || (inNodeModules ? join(homedir(), '.dsh', 'voice-enhance', 'models') : join(pkgRoot, '.models')),
-)
+import { defaultModelsDir as MODELS_DIR } from '../lib/audio-core.js'
 
 const MODELS = [
   {

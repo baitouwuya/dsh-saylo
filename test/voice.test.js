@@ -17,8 +17,9 @@ function fixture(approvals) {
     send: (...args) => { sent.push(args); agent.status = 'running' },
     stop: () => { agent.status = 'idle' },
   }
-  const v = createVoice({ speechController, on: (k, fn) => { listeners[k] = fn }, emit: (k, data) => { emitted.push([k, data]) } }, sessions, () => settings, approvals)
-  return { v, agent, settings, provider, speechController, sessions, listeners, calls, sent, result, emitted }
+  const ctx = { speechController, on: (k, fn) => { listeners[k] = fn }, emit: (k, data) => { emitted.push([k, data]) } }
+  const v = createVoice(ctx, sessions, () => settings, approvals)
+  return { v, ctx, agent, settings, provider, speechController, sessions, listeners, calls, sent, result, emitted }
 }
 
 test('local-only readiness, PCM WAV header, release dispatch, timestamps and executing state', async () => {
@@ -259,4 +260,45 @@ test('submitDirectiveAudio cancels silent holds when cancelEmptyDirective is tru
   assert.deepEqual(f2.emitted, [['voice-enhance/directive', { captureId: id2, text: '', cancelled: false }]])
   assert.equal(f2.v.liveStatus().state, 'dictating')
   f2.v.discard(id2)
+})
+
+test('truncated direct and keyword selection rewrites keep the original and report the specific error', async () => {
+  for (const selectionDirect of [true, false]) {
+    const { v, result, sent } = fixture()
+    const live = { selectedText: '原文', selectionTruncated: true, isEditableText: true }
+    const id = v.begin(undefined, 'dictation', live)
+    result.resolve({ text: '翻译成中文' })
+    await assert.rejects(v.submitAudioBuffer(id, [0, 0], 'pcm', undefined, assert.fail, undefined, { selectionDirect }),
+      /选中文本过长，已跳过改写并保留原文/)
+    assert.equal(v.liveStatus().state, 'error')
+    assert.deepEqual(sent, [])
+  }
+})
+
+test('read-only island cards have one capture-scoped terminal event on success, streaming failure and cancellation', async () => {
+  for (const outcome of ['final', 'error', 'cancelled']) {
+    const { ctx, v, result, emitted } = fixture()
+    const partial = Promise.withResolvers(), resume = Promise.withResolvers()
+    ctx.get = () => ({ prepareCall: () => ({ async *stream() {
+      yield { type: 'text-delta', text: '正在处理' }
+      partial.resolve()
+      await resume.promise
+      if (outcome === 'error') throw new Error('stream failed')
+      yield { type: 'text-delta', text: '完成' }
+    } }) })
+    const live = { selectedText: '选中的内容', isEditableText: false }
+    const id = v.begin(undefined, 'dictation')
+    result.resolve({ text: '总结' })
+    const pending = v.submitAudioBuffer(id, [0, 0], 'pcm', live, assert.fail, undefined, { selectionDirect: true })
+    await partial.promise
+    if (outcome === 'cancelled') v.discard(id)
+    resume.resolve()
+    if (outcome === 'error') await assert.rejects(pending, /划词处理失败/)
+    else await pending
+    const cards = emitted.filter(([name]) => name === 'voice-enhance/island-result').map(([, value]) => value)
+    assert.deepEqual(cards[0], { captureId: id, status: 'streaming', title: '总结', text: '正在处理', streaming: true })
+    assert.deepEqual(cards.filter(c => !c.streaming), [{
+      captureId: id, status: outcome, title: '总结', text: outcome === 'final' ? '正在处理完成' : '', streaming: false,
+    }])
+  }
 })
