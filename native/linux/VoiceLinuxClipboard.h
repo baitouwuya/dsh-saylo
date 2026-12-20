@@ -9,6 +9,7 @@
 #include <QStandardPaths>
 #include <QString>
 #include <QThread>
+#include <QUuid>
 #include <cstdlib>
 
 namespace saylo {
@@ -149,14 +150,28 @@ public:
             || (!isWayland() && !QStandardPaths::findExecutable(QStringLiteral("xdotool")).isEmpty());
     }
 
+    static QString readPrimarySelection() {
+        if (isWayland() && !QStandardPaths::findExecutable(QStringLiteral("wl-paste")).isEmpty()) {
+            return runQuick(QStringLiteral("wl-paste"), {QStringLiteral("--primary"), QStringLiteral("--no-newline")}, 120);
+        }
+        if (!QStandardPaths::findExecutable(QStringLiteral("xclip")).isEmpty()) {
+            return runQuick(QStringLiteral("xclip"), {QStringLiteral("-o"), QStringLiteral("-selection"), QStringLiteral("primary")}, 120);
+        }
+        return {};
+    }
+
     // Active non-destructive Ctrl+C (or Ctrl+Shift+C in terminals) selection probe.
-    // ONLY called on deliberate long-press (>=350ms), NEVER reads stale Linux PRIMARY selection!
+    // Uses a unique --sensitive sentinel instead of `wl-copy --clear` because KDE Klipper's
+    // "Prevent empty clipboard" immediately restores old clipboard content after `--clear`,
+    // which previously caused false-positive selection detection when nothing was selected.
     static QString probeActiveSelection(const QString &appHint, bool isSecureField) {
         if (isSecureField || !hasKeyInjector()) return {};
         const bool terminal = isTerminalApp(appHint);
         const QString saved = readClipboard();
-        clearClipboard();
-        QThread::msleep(20);
+        const QString sentinel = QStringLiteral("__dsh_saylo_probe_%1__")
+                                     .arg(QUuid::createUuid().toString(QUuid::Id128));
+        if (!copyToClipboard(sentinel, true)) return {};
+        QThread::msleep(25);
 
         bool sent = false;
         if (!QStandardPaths::findExecutable(QStringLiteral("ydotool")).isEmpty()) {
@@ -186,14 +201,31 @@ public:
         QString probed;
         if (sent) {
             QThread::msleep(65);
-            probed = readClipboard();
+            const QString after = readClipboard();
+            if (!after.isEmpty() && after != sentinel) {
+                probed = after;
+            }
         }
-        // Restore prior clipboard cleanly (marked --sensitive so Klipper doesn't log probe churn).
+        // Restore prior clipboard cleanly (marked --sensitive so Klipper doesn't record probe churn).
         if (!saved.isEmpty()) {
             copyToClipboard(saved, true);
-        } else if (!probed.isEmpty()) {
+        } else {
             clearClipboard();
         }
+
+        // Guard against code editors (VS Code, Cursor, Antigravity, Kate, Zed, JetBrains) that
+        // auto-copy the entire current line (ending with '\n') on Ctrl+C when selection is empty.
+        static const QRegularExpression lineCopyEditors(
+            QStringLiteral("(code|cursor|antigravity|kate|kwrite|zed|jetbrains|idea|pycharm|clion|webstorm|goland)")
+        );
+        if (!probed.isEmpty() && probed.endsWith(QLatin1Char('\n'))
+            && lineCopyEditors.match(appHint.toLower()).hasMatch()) {
+            const QString primary = readPrimarySelection();
+            if (primary != probed && primary != probed.chopped(1)) {
+                return {};
+            }
+        }
+
         if (probed.size() > 8000) probed.truncate(8000);
         return probed;
     }
