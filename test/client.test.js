@@ -105,7 +105,7 @@ test('renders voice controls, configuration edits and actual GUI navigation', as
   controls.find(x => x.props.name === 'micWarmMode').props.onChange({ target: { value: 'always' } })
   f.render().all.find(x => x.type === 'form').props.onSubmit({ preventDefault() {} }); await tick()
   assert.deepEqual(f.calls.at(-1), { action: 'settings', settings: { micWarmMode: 'always', voiceApproval: false } })
-  await view.button('desk').onClick()
+  await f.render().button('desk').onClick()
   f.events.focus.onmessage({ data: JSON.stringify('chat') })
   assert.deepEqual(f.opened, ['desk', 'chat'])
   f.status.state = 'steering'; f.status.awaitingSend = true
@@ -231,7 +231,7 @@ test('Qwen3-ASR model status card shows install progress, mirror toggle, one-cli
   f.render(); await tick()
   let view = f.render()
   // Summary bar shows alert badge when model is missing; clicking jumps to Keys & STT tab
-  view.button('千问模型未就绪 · 去一键安装').onClick()
+  view.button('千问模型未就绪 · 去安装').onClick()
   view = f.render()
   assert.equal(view.button('按键与引擎')['aria-selected'], true)
   assert.match(view.text, /千问本地模型安装状态.*未完整安装.*1\/3 待下载/)

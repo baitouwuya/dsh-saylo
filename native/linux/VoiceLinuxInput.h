@@ -9,11 +9,14 @@
 #include <QString>
 #include <QStringList>
 #include <QTimer>
+#include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <fcntl.h>
 #include <functional>
 #include <linux/input.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -184,7 +187,7 @@ public:
     explicit GlobalInputMonitor(QObject *parent = nullptr) : QObject(parent) {
         setupControlSocket();
         scanKeyboards();
-        rescanTimer_.setInterval(12000);
+        rescanTimer_.setInterval(4000);
         connect(&rescanTimer_, &QTimer::timeout, this, &GlobalInputMonitor::scanKeyboards);
         rescanTimer_.start();
     }
@@ -236,7 +239,66 @@ private:
         devices_.clear();
     }
 
+    void resetModifiers() {
+        leftCtrl_ = rightCtrl_ = false;
+        leftAlt_ = rightAlt_ = false;
+        leftShift_ = rightShift_ = false;
+        leftSuper_ = rightSuper_ = false;
+    }
+
+    void removeDeviceByFd(int fd) {
+        bool removed = false;
+        for (auto it = devices_.begin(); it != devices_.end();) {
+            if (it->fd == fd) {
+                if (it->notifier) {
+                    it->notifier->setEnabled(false);
+                    it->notifier->deleteLater();
+                }
+                if (it->fd >= 0) ::close(it->fd);
+                it = devices_.erase(it);
+                removed = true;
+            } else {
+                ++it;
+            }
+        }
+        if (removed) resetModifiers();
+    }
+
+    static bool isDeviceAlive(const Device &dev) {
+        if (dev.fd < 0) return false;
+        char nameBuf[64]{};
+        if (ioctl(dev.fd, EVIOCGNAME(sizeof(nameBuf)), nameBuf) < 0) return false;
+        struct stat fdSt{};
+        struct stat pathSt{};
+        if (::fstat(dev.fd, &fdSt) != 0) return false;
+        const QByteArray p = dev.path.toUtf8();
+        if (::stat(p.constData(), &pathSt) != 0) return false;
+        if (fdSt.st_dev != pathSt.st_dev || fdSt.st_ino != pathSt.st_ino || fdSt.st_rdev != pathSt.st_rdev) {
+            return false;
+        }
+        return true;
+    }
+
+    void pruneDeadDevices() {
+        bool pruned = false;
+        for (auto it = devices_.begin(); it != devices_.end();) {
+            if (!isDeviceAlive(*it)) {
+                if (it->notifier) {
+                    it->notifier->setEnabled(false);
+                    it->notifier->deleteLater();
+                }
+                if (it->fd >= 0) ::close(it->fd);
+                it = devices_.erase(it);
+                pruned = true;
+            } else {
+                ++it;
+            }
+        }
+        if (pruned) resetModifiers();
+    }
+
     void scanKeyboards() {
+        pruneDeadDevices();
         QDir dir(QStringLiteral("/dev/input"));
         const QStringList entries = dir.entryList({QStringLiteral("event*")}, QDir::System | QDir::Readable);
         for (const QString &entry : entries) {
@@ -258,6 +320,28 @@ private:
             connect(notifier, &QSocketNotifier::activated, this, [this, fd]() { readEvents(fd); });
             devices_.push_back(Device{fd, path, notifier});
         }
+    }
+
+    void syncModifiersFromHardware() {
+        bool lc = false, rc = false, la = false, ra = false, ls = false, rs = false, lm = false, rm = false;
+        uint8_t keyState[(KEY_MAX / 8) + 1]{};
+        for (const auto &dev : devices_) {
+            if (dev.fd < 0) continue;
+            std::memset(keyState, 0, sizeof(keyState));
+            if (ioctl(dev.fd, EVIOCGKEY(sizeof(keyState)), keyState) < 0) continue;
+            lc = lc || isBitSet(keyState, KEY_LEFTCTRL);
+            rc = rc || isBitSet(keyState, KEY_RIGHTCTRL);
+            la = la || isBitSet(keyState, KEY_LEFTALT);
+            ra = ra || isBitSet(keyState, KEY_RIGHTALT);
+            ls = ls || isBitSet(keyState, KEY_LEFTSHIFT);
+            rs = rs || isBitSet(keyState, KEY_RIGHTSHIFT);
+            lm = lm || isBitSet(keyState, KEY_LEFTMETA);
+            rm = rm || isBitSet(keyState, KEY_RIGHTMETA);
+        }
+        leftCtrl_ = lc; rightCtrl_ = rc;
+        leftAlt_ = la; rightAlt_ = ra;
+        leftShift_ = ls; rightShift_ = rs;
+        leftSuper_ = lm; rightSuper_ = rm;
     }
 
     ModState currentMods() const {
@@ -284,10 +368,24 @@ private:
         struct input_event ev{};
         while (true) {
             const ssize_t n = ::read(fd, &ev, sizeof(ev));
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+                // Device disconnected / suspended (ENODEV, EIO, EBADF): drop stale fd & schedule fast reconnect.
+                removeDeviceByFd(fd);
+                QTimer::singleShot(600, this, &GlobalInputMonitor::scanKeyboards);
+                QTimer::singleShot(2000, this, &GlobalInputMonitor::scanKeyboards);
+                return;
+            }
+            if (n == 0) {
+                removeDeviceByFd(fd);
+                QTimer::singleShot(600, this, &GlobalInputMonitor::scanKeyboards);
+                return;
+            }
             if (n != static_cast<ssize_t>(sizeof(ev))) break;
             if (ev.type != EV_KEY) continue;
             const int code = static_cast<int>(ev.code);
             if (ev.value == 1) {
+                syncModifiersFromHardware();
                 updateModifier(code, true);
                 if (onKeyDown) onKeyDown(code, currentMods());
             } else if (ev.value == 0) {

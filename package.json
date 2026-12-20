@@ -1,6 +1,6 @@
 {
   "name": "dsh-saylo",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "private": false,
   "type": "module",
   "description": "DSH-Saylo (声落) — Local streaming voice input method with Rust 32ms denoising, continuous adaptive owner voiceprint, Hold-to-Direct, streaming Dynamic Island Markdown card, and Quick History Picker for macOS, Linux & Windows (DeepSeek Harness).",
