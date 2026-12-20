@@ -17,6 +17,84 @@ import IOKit.hidsystem
     private var readyCuePlayed = false
     private var readyCueTimer: Timer?
     private var lastStandaloneF5At: TimeInterval = 0
+    private var lastStandaloneCustomHistAt: TimeInterval = 0
+    private var customPrimary: CustomMacKey?
+    private var customSecondary: CustomMacKey?
+    private var customHistory: CustomMacKey?
+
+    private struct CustomMacKey {
+        let spec: String
+        let keyCode: Int64
+        let mods: NSEvent.ModifierFlags
+        let isModifierOnly: Bool
+        let deviceMask: UInt
+        let isDoubleTap: Bool
+
+        static let codeMap: [String: Int64] = [
+            "KeyA": 0, "KeyS": 1, "KeyD": 2, "KeyF": 3, "KeyH": 4, "KeyG": 5, "KeyZ": 6, "KeyX": 7, "KeyC": 8, "KeyV": 9,
+            "KeyB": 11, "KeyQ": 12, "KeyW": 13, "KeyE": 14, "KeyR": 15, "KeyY": 16, "KeyT": 17,
+            "Digit1": 18, "Digit2": 19, "Digit3": 20, "Digit4": 21, "Digit6": 22, "Digit5": 23, "Equal": 24,
+            "Digit9": 25, "Digit7": 26, "Minus": 27, "Digit8": 28, "Digit0": 29, "BracketRight": 30,
+            "KeyO": 31, "KeyU": 32, "BracketLeft": 33, "KeyI": 34, "KeyP": 35, "KeyL": 37, "KeyJ": 38,
+            "Quote": 39, "KeyK": 40, "Semicolon": 41, "Backslash": 42, "Comma": 43, "Slash": 44, "KeyN": 45,
+            "KeyM": 46, "Period": 47, "Tab": 48, "Space": 49, "Backquote": 50, "CapsLock": 57,
+            "F1": 122, "F2": 120, "F3": 99, "F4": 118, "F5": 96, "F6": 97, "F7": 98, "F8": 100, "F9": 101,
+            "F10": 109, "F11": 103, "F12": 111, "F13": 105, "F14": 107, "F15": 113, "F16": 106, "F17": 64,
+            "F18": 79, "F19": 80, "F20": 90,
+            "Insert": 114, "Home": 115, "PageUp": 116, "Delete": 117, "End": 119, "PageDown": 121,
+            "MetaRight": 54, "MetaLeft": 55, "ShiftLeft": 56, "AltLeft": 58, "ControlLeft": 59,
+            "ShiftRight": 60, "AltRight": 61, "ControlRight": 62,
+        ]
+        static let modInfo: [String: (NSEvent.ModifierFlags, UInt)] = [
+            "ControlLeft": (.control, UInt(NX_DEVICELCTLKEYMASK)),
+            "ControlRight": (.control, UInt(NX_DEVICERCTLKEYMASK)),
+            "AltLeft": (.option, UInt(NX_DEVICELALTKEYMASK)),
+            "AltRight": (.option, UInt(NX_DEVICERALTKEYMASK)),
+            "ShiftLeft": (.shift, UInt(NX_DEVICELSHIFTKEYMASK)),
+            "ShiftRight": (.shift, UInt(NX_DEVICERSHIFTKEYMASK)),
+            "MetaLeft": (.command, UInt(NX_DEVICELCMDKEYMASK)),
+            "MetaRight": (.command, UInt(NX_DEVICERCMDKEYMASK)),
+        ]
+
+        static func parse(_ value: String) -> CustomMacKey? {
+            if value == "right_control" { return parse("custom:ControlRight") }
+            if value == "double_right_control" { return parse("double:custom:ControlRight") }
+            let isDouble: Bool
+            let raw: String
+            if value.hasPrefix("double:custom:") {
+                isDouble = true
+                raw = String(value.dropFirst(14))
+            } else if value.hasPrefix("custom:") {
+                isDouble = false
+                raw = String(value.dropFirst(7))
+            } else {
+                return nil
+            }
+            let parts = raw.split(separator: "+").map(String.init)
+            guard let base = parts.last, let code = codeMap[base] else { return nil }
+            if parts.count == 1 {
+                if let info = modInfo[base] {
+                    return CustomMacKey(spec: value, keyCode: code, mods: info.0, isModifierOnly: true, deviceMask: info.1, isDoubleTap: isDouble)
+                }
+                return CustomMacKey(spec: value, keyCode: code, mods: [], isModifierOnly: false, deviceMask: 0, isDoubleTap: isDouble)
+            }
+            var mods: NSEvent.ModifierFlags = []
+            for p in parts.dropLast() {
+                switch p {
+                case "Ctrl": mods.insert(.control)
+                case "Alt": mods.insert(.option)
+                case "Shift": mods.insert(.shift)
+                case "Super": mods.insert(.command)
+                default: return nil
+                }
+            }
+            return CustomMacKey(spec: value, keyCode: code, mods: mods, isModifierOnly: false, deviceMask: 0, isDoubleTap: isDouble)
+        }
+
+        func sameSingleKey(as other: CustomMacKey) -> Bool {
+            !isDoubleTap && other.isDoubleTap && keyCode == other.keyCode && mods == other.mods && isModifierOnly == other.isModifierOnly
+        }
+    }
     private var directivePhase: DirectivePhase = .none
     private var directiveTimer: Timer?
     private var directiveText = ""
@@ -157,6 +235,9 @@ import IOKit.hidsystem
                 hotkey = next
                 secondary = second
                 historyHotkey = nextHistoryKey
+                customPrimary = CustomMacKey.parse(hotkey)
+                customSecondary = CustomMacKey.parse(secondary)
+                customHistory = CustomMacKey.parse(historyHotkey)
                 monitor()
             }
             refreshWarmth()
@@ -304,8 +385,9 @@ import IOKit.hidsystem
 
     private func render(immediateHide: Bool = false) {
         guard NSScreen.main != nil else { return }
-        let key = ["right_option": "右 ⌥", "option+space": "⌥ Space", "f5": "F5"][hotkey] ?? "光球"
-        let approvalKey = ["right_option": "右 ⌥", "option+space": "⌥ Space", "f5": "F5"][secondary != "off" ? secondary : hotkey] ?? key
+        let key = ["right_option": "右 ⌥", "right_control": "右 ⌃", "option+space": "⌥ Space", "f5": "F5"][hotkey]
+            ?? (hotkey.hasPrefix("custom:") ? String(hotkey.dropFirst(7)).replacingOccurrences(of: "Key", with: "") : "光球")
+        let approvalKey = ["right_option": "右 ⌥", "right_control": "右 ⌃", "option+space": "⌥ Space", "f5": "F5"][secondary != "off" ? secondary : hotkey] ?? key
         let activeHint: String
         if source != nil && !livePartial.isEmpty {
             activeHint = livePartial
@@ -461,7 +543,8 @@ import IOKit.hidsystem
         // Render the floating capsule immediately before IPC/CoreAudio work so wake-up feels instant.
         render()
         if capture.isReady {
-            if (historyHotkey == "double_f5" && from == "f5") || (historyHotkey == "double_right_option" && from == "right_option") {
+            let sharesCustomDouble = customPrimary != nil && customHistory != nil && customPrimary!.sameSingleKey(as: customHistory!) && from == hotkey
+            if sharesCustomDouble || (historyHotkey == "double_f5" && from == "f5") || (historyHotkey == "double_right_option" && from == "right_option") {
                 // Defer ready earcon slightly so a rapid double-tap F5 opens History silently with zero beep.
                 readyCueTimer = Timer.scheduledTimer(withTimeInterval: 0.24, repeats: false) { [weak self] _ in
                     MainActor.assumeIsolated {
@@ -690,7 +773,8 @@ import IOKit.hidsystem
     private func handleTriggerDown(_ key: String) {
         if source == key {
             let now = ProcessInfo.processInfo.systemUptime
-            if ((key == "f5" && historyHotkey == "double_f5") || (key == "right_option" && historyHotkey == "double_right_option")) && directivePhase == .none && (now - pressedAt) < 0.42 {
+            let sharesCustomDouble = customPrimary != nil && customHistory != nil && customPrimary!.sameSingleKey(as: customHistory!) && key == hotkey
+            if (sharesCustomDouble || (key == "f5" && historyHotkey == "double_f5") || (key == "right_option" && historyHotkey == "double_right_option")) && directivePhase == .none && (now - pressedAt) < 0.42 {
                 swallowDoubleTapUp = true
                 cancel("double_tap")
                 toggleHistoryPanel()
@@ -883,7 +967,41 @@ import IOKit.hidsystem
             return true
         }
 
-        // Toggle History Quick-Paste Picker (Option+H, Option+V, or standalone Double-Tap F5)
+        // Toggle History Quick-Paste Picker (presets + custom single/chord/double-tap)
+        if let ch = customHistory {
+            let sharesPrimary = customPrimary != nil && customPrimary!.sameSingleKey(as: ch)
+            if !sharesPrimary {
+                if ch.isModifierOnly && event.type == .flagsChanged && code == ch.keyCode {
+                    if flags.rawValue & ch.deviceMask != 0 && mods == ch.mods {
+                        if ch.isDoubleTap {
+                            let now = ProcessInfo.processInfo.systemUptime
+                            if now - lastStandaloneCustomHistAt < 0.42 {
+                                lastStandaloneCustomHistAt = 0
+                                toggleHistoryPanel()
+                            } else {
+                                lastStandaloneCustomHistAt = now
+                            }
+                        } else {
+                            toggleHistoryPanel()
+                        }
+                        return false
+                    }
+                } else if !ch.isModifierOnly && event.type == .keyDown && !event.isARepeat && code == ch.keyCode && mods == ch.mods {
+                    if ch.isDoubleTap {
+                        let now = ProcessInfo.processInfo.systemUptime
+                        if now - lastStandaloneCustomHistAt < 0.42 {
+                            lastStandaloneCustomHistAt = 0
+                            toggleHistoryPanel()
+                            return true
+                        }
+                        lastStandaloneCustomHistAt = now
+                        return false
+                    }
+                    toggleHistoryPanel()
+                    return true
+                }
+            }
+        }
         if event.type == .keyDown && !event.isARepeat {
             if mods == .option && ((historyHotkey == "option+h" && code == 4) || (historyHotkey == "option+v" && code == 9)) {
                 toggleHistoryPanel()
@@ -930,6 +1048,12 @@ import IOKit.hidsystem
                 handleTriggerUp("f5")
                 return true
             }
+            for (slot, ck) in [(hotkey, customPrimary), (secondary, customSecondary)] {
+                if let ck, !ck.isModifierOnly, code == ck.keyCode {
+                    handleTriggerUp(slot)
+                    return true
+                }
+            }
             return false
         }
         if event.type == .flagsChanged {
@@ -937,16 +1061,40 @@ import IOKit.hidsystem
                 if !flags.contains(.option) { handleTriggerUp("option+space") }
                 return false
             }
+            for (slot, ck) in [(hotkey, customPrimary), (secondary, customSecondary)] {
+                guard let ck else { continue }
+                if !ck.isModifierOnly && source == slot && !ck.mods.isEmpty && !flags.contains(ck.mods) {
+                    handleTriggerUp(slot)
+                    return false
+                }
+                if ck.isModifierOnly && code == ck.keyCode {
+                    if flags.rawValue & ck.deviceMask == 0 {
+                        handleTriggerUp(slot)
+                        return false
+                    }
+                    if mods == ck.mods {
+                        handleTriggerDown(slot)
+                        return false
+                    }
+                }
+            }
             if code == 61 && flags.rawValue & UInt(NX_DEVICERALTKEYMASK) == 0 {
                 handleTriggerUp("right_option")
                 return false
             }
             if code == 61 && mods == .option && [hotkey, secondary].contains("right_option") {
                 handleTriggerDown("right_option")
-            } else if source == "right_option" && !toggleLatched {
+            } else if (source == "right_option" || (customPrimary?.isModifierOnly == true && source == hotkey)) && !toggleLatched {
                 cancel("shortcut")
             }
             return false
+        }
+        for (slot, ck) in [(hotkey, customPrimary), (secondary, customSecondary)] {
+            if let ck, !ck.isModifierOnly, code == ck.keyCode, mods == ck.mods {
+                if event.isARepeat { return true }
+                handleTriggerDown(slot)
+                return true
+            }
         }
         let key = code == 49 && mods == .option ? "option+space" : isF5Code(code) && mods.isEmpty ? "f5" : nil
         if let key, [hotkey, secondary].contains(key) {

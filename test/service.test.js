@@ -164,6 +164,17 @@ test('voice IME settings validate bindings, privacy fields and gracefully ignore
   assert.equal(defaultSettingsForPlatform('win32').pttHotkey, 'right_control')
   assert.equal(validateSettings({}, 'linux').pttHotkey, 'right_control')
   assert.equal(validateSettings({ pttHotkey: 'right_option' }, 'linux').pttHotkey, 'right_option')
+  // Custom recorded hotkeys (single modifier, function/special key, chord, and double-tap history)
+  for (const good of ['custom:F8', 'custom:ShiftRight', 'custom:CapsLock', 'custom:Insert', 'custom:Ctrl+Shift+Space', 'custom:Alt+KeyK']) {
+    assert.equal(validateSettings({ pttHotkey: good }).pttHotkey, good)
+  }
+  for (const goodHist of ['custom:F9', 'custom:Alt+KeyH', 'double:custom:ShiftRight', 'double:custom:F8']) {
+    assert.equal(validateSettings({ historyHotkey: goodHist }).historyHotkey, goodHist)
+  }
+  for (const bad of ['custom:', 'custom:KeyA', 'custom:Escape', 'custom:Alt+Ctrl+KeyA', 'double:custom:Ctrl+KeyA']) {
+    assert.throws(() => validateSettings({ pttHotkey: bad }), TypeError)
+  }
+  assert.throws(() => validateSettings({ historyHotkey: 'double:custom:Ctrl+KeyK' }), TypeError)
   for (const patch of [{ historyHotkey: 'x' }, { holdDirective: 'yes' },
     { screenContext: 1 }, { dictationPolish: null }, { selectionRewrite: 'false' }]) {
     assert.throws(() => validateSettings(patch), TypeError)

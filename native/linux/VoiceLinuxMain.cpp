@@ -85,9 +85,10 @@ public:
             emitJson(msg);
         };
 
-        input_.onKeyDown = [this](int code, bool altHeld) { handleKeyDown(code, altHeld); };
+        input_.onKeyDown = [this](int code, ModState mods) { handleKeyDown(code, mods); };
         input_.onKeyUp = [this](int code) { handleKeyUp(code); };
         input_.onControlCommand = [this](QString cmd) { handleControlCommand(cmd); };
+        reparseHotkeys();
 
         holdThresholdTimer_.setSingleShot(true);
         QObject::connect(&holdThresholdTimer_, &QTimer::timeout, &capture_, [this]() {
@@ -164,6 +165,7 @@ private:
             settings_.secondaryAction = msg.value(QStringLiteral("secondaryAction")).toString(QStringLiteral("agent"));
             settings_.secondaryTriggerMode = msg.value(QStringLiteral("secondaryTriggerMode")).toString(QStringLiteral("hold"));
             settings_.micWarmMode = msg.value(QStringLiteral("micWarmMode")).toString(QStringLiteral("smart"));
+            reparseHotkeys();
 
             sound_.enabled = settings_.soundCues;
             capture_.setWarmMode(settings_.micWarmMode);
@@ -237,7 +239,13 @@ private:
         }
     }
 
-    void handleKeyDown(int code, bool altHeld) {
+    void reparseHotkeys() {
+        primaryHk_ = parseHotkeySpec(settings_.pttHotkey);
+        secondaryHk_ = parseHotkeySpec(settings_.secondaryHotkey);
+        historyHk_ = parseHotkeySpec(settings_.historyHotkey);
+    }
+
+    void handleKeyDown(int code, ModState mods) {
         if (!settings_.enabled) return;
 
         // Esc cancels active dictation or closes overlays.
@@ -251,16 +259,19 @@ private:
             return;
         }
 
-        // Alt+H / Alt+V history picker
-        if (altHeld && ((settings_.historyHotkey == QStringLiteral("option+h") && code == KEY_H)
-                     || (settings_.historyHotkey == QStringLiteral("option+v") && code == KEY_V))) {
+        const bool primaryMatched = primaryHk_.matchesDown(code, mods);
+        const bool historySharesPrimary = historyHk_.isDoubleTap && historyHk_.sameSingleKey(primaryHk_);
+
+        // Non-double-tap history hotkey (e.g. Alt+H, Alt+V, custom:Ctrl+Shift+H, custom:F8)
+        if (historyHk_.valid() && !historyHk_.isDoubleTap && !historySharesPrimary
+            && historyHk_.matchesDown(code, mods)) {
             historyPicker_.toggleShow();
             return;
         }
 
-        // Standalone double-tap history key when it differs from primary hotkey
-        if (settings_.historyHotkey == QStringLiteral("double_right_control")
-            && settings_.pttHotkey != QStringLiteral("right_control") && code == KEY_RIGHTCTRL) {
+        // Standalone double-tap history hotkey when it differs from primary hotkey
+        if (historyHk_.valid() && historyHk_.isDoubleTap && !historySharesPrimary
+            && historyHk_.matchesDown(code, mods)) {
             const qint64 now = QDateTime::currentMSecsSinceEpoch();
             if (now - lastStandaloneHistoryMs_ < 420) {
                 lastStandaloneHistoryMs_ = 0;
@@ -268,37 +279,13 @@ private:
                 return;
             }
             lastStandaloneHistoryMs_ = now;
-        } else if (settings_.historyHotkey == QStringLiteral("double_right_option")
-            && settings_.pttHotkey != QStringLiteral("right_option") && code == KEY_RIGHTALT) {
-            const qint64 now = QDateTime::currentMSecsSinceEpoch();
-            if (now - lastStandaloneHistoryMs_ < 420) {
-                lastStandaloneHistoryMs_ = 0;
-                historyPicker_.toggleShow();
-                return;
-            }
-            lastStandaloneHistoryMs_ = now;
-        } else if (settings_.historyHotkey == QStringLiteral("double_f5")
-            && settings_.pttHotkey != QStringLiteral("f5") && code == KEY_F5) {
-            const qint64 now = QDateTime::currentMSecsSinceEpoch();
-            if (now - lastStandaloneHistoryMs_ < 420) {
-                lastStandaloneHistoryMs_ = 0;
-                historyPicker_.toggleShow();
-                return;
-            }
-            lastStandaloneHistoryMs_ = now;
+            return;
         }
 
-        const bool primaryIsChord = (settings_.pttHotkey == QStringLiteral("option+space"));
-        const int primaryCode = primaryIsChord ? KEY_SPACE : hotkeyNameToEvdev(settings_.pttHotkey);
-        const int secondaryCode = hotkeyNameToEvdev(settings_.secondaryHotkey);
-        const bool primaryMatched = primaryIsChord ? (altHeld && code == KEY_SPACE)
-                                                   : (primaryCode >= 0 && code == primaryCode);
-
-        // If user holds a modifier primary key (Right Ctrl / Right Alt) and presses another key
-        // (e.g. Right Ctrl + C), treat it as a normal keyboard shortcut and cancel dictation silently.
+        // If user holds a modifier-only primary key (Right Ctrl / Right Alt / Right Shift / etc.)
+        // and presses another key (e.g. Right Ctrl + C), treat it as a normal shortcut and cancel silently.
         if (!primaryMatched && primaryKeyDown_ && activeHold_
-            && (settings_.pttHotkey == QStringLiteral("right_control") || settings_.pttHotkey == QStringLiteral("right_option"))
-            && !directivePhase_ && !selectionDirectMode_) {
+            && primaryHk_.isModifierOnly && !directivePhase_ && !selectionDirectMode_) {
             cancelActive(true, false);
             return;
         }
@@ -308,12 +295,8 @@ private:
             primaryKeyDown_ = true;
             const qint64 now = QDateTime::currentMSecsSinceEpoch();
 
-            // Double-tap primary key (Right Ctrl, Right Alt, or F5) → cancel first tap silently & open Quick History Picker.
-            const bool doubleTapMatchesPrimary =
-                (settings_.historyHotkey == QStringLiteral("double_right_control") && settings_.pttHotkey == QStringLiteral("right_control"))
-                || (settings_.historyHotkey == QStringLiteral("double_right_option") && settings_.pttHotkey == QStringLiteral("right_option"))
-                || (settings_.historyHotkey == QStringLiteral("double_f5") && settings_.pttHotkey == QStringLiteral("f5"));
-            if (doubleTapMatchesPrimary
+            // Double-tap primary key → cancel first tap silently & open Quick History Picker.
+            if (historySharesPrimary
                 && activeHold_ && !directivePhase_ && !selectionDirectMode_
                 && (now - lastPrimaryDownMs_) < 420) {
                 lastPrimaryDownMs_ = 0;
@@ -324,7 +307,6 @@ private:
             lastPrimaryDownMs_ = now;
 
             if (activeHold_) {
-                // Second tap in toggle mode finishes recording immediately (45ms tail).
                 if (activeToggleMode_) {
                     finishActive(false);
                 }
@@ -342,7 +324,7 @@ private:
             return;
         }
 
-        if (secondaryCode >= 0 && code == secondaryCode) {
+        if (secondaryHk_.matchesDown(code, mods)) {
             if (secondaryKeyDown_) return;
             secondaryKeyDown_ = true;
             if (activeHold_) {
@@ -355,11 +337,7 @@ private:
     }
 
     void handleKeyUp(int code) {
-        const bool primaryIsChord = (settings_.pttHotkey == QStringLiteral("option+space"));
-        const int primaryCode = primaryIsChord ? KEY_SPACE : hotkeyNameToEvdev(settings_.pttHotkey);
-        const int secondaryCode = hotkeyNameToEvdev(settings_.secondaryHotkey);
-
-        if (primaryCode >= 0 && code == primaryCode) {
+        if (primaryHk_.valid() && code == primaryHk_.keyCode) {
             primaryKeyDown_ = false;
             holdThresholdTimer_.stop();
             if (!activeHold_) return;
@@ -369,7 +347,6 @@ private:
                 return;
             }
             if (directivePhase_) {
-                // End directive phase, keep recording seamlessly for the main body!
                 directivePhase_ = false;
                 const QByteArray dirPcm = capture_.splitDirective(true);
                 if (settings_.cancelEmptyDirective && AudioCapture::computeRms(dirPcm) < 0.008) {
@@ -390,7 +367,7 @@ private:
             return;
         }
 
-        if (secondaryCode >= 0 && code == secondaryCode) {
+        if (secondaryHk_.valid() && code == secondaryHk_.keyCode) {
             secondaryKeyDown_ = false;
             if (activeHold_ && !activeToggleMode_) {
                 finishActive(false);
@@ -448,10 +425,7 @@ private:
         }
         emitJson(start);
 
-        const bool doubleTapSharesPrimary =
-            (settings_.historyHotkey == QStringLiteral("double_right_control") && source == QStringLiteral("right_control"))
-            || (settings_.historyHotkey == QStringLiteral("double_right_option") && source == QStringLiteral("right_option"))
-            || (settings_.historyHotkey == QStringLiteral("double_f5") && source == QStringLiteral("f5"));
+        const bool doubleTapSharesPrimary = historyHk_.isDoubleTap && historyHk_.sameSingleKey(primaryHk_) && source == settings_.pttHotkey;
         if (doubleTapSharesPrimary) {
             readyCueTimer_.start(240);
         } else {
@@ -521,6 +495,9 @@ private:
     }
 
     Settings settings_;
+    ParsedHotkey primaryHk_;
+    ParsedHotkey secondaryHk_;
+    ParsedHotkey historyHk_;
     SoundCues sound_;
     AudioCapture capture_;
     GlobalInputMonitor input_;

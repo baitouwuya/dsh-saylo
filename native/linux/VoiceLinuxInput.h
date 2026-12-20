@@ -7,10 +7,11 @@
 #include <QObject>
 #include <QSocketNotifier>
 #include <QString>
+#include <QStringList>
 #include <QTimer>
 #include <cstdint>
-#include <functional>
 #include <fcntl.h>
+#include <functional>
 #include <linux/input.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -18,22 +19,168 @@
 
 namespace saylo {
 
-// Maps Saylo hotkey names to Linux evdev keycodes.
-inline int hotkeyNameToEvdev(const QString &name) {
-    if (name == QStringLiteral("f5")) return KEY_F5;
-    if (name == QStringLiteral("right_option")) return KEY_RIGHTALT;
-    if (name == QStringLiteral("left_option")) return KEY_LEFTALT;
-    if (name == QStringLiteral("right_command")) return KEY_RIGHTMETA;
-    if (name == QStringLiteral("right_control")) return KEY_RIGHTCTRL;
-    if (name == QStringLiteral("fn")) return KEY_FN;
+struct ModState {
+    bool ctrl = false;
+    bool alt = false;
+    bool shift = false;
+    bool super = false;
+};
+
+struct ParsedHotkey {
+    int keyCode = -1;
+    bool needCtrl = false;
+    bool needAlt = false;
+    bool needShift = false;
+    bool needSuper = false;
+    bool isModifierOnly = false;
+    bool isDoubleTap = false;
+
+    bool valid() const { return keyCode >= 0; }
+    bool hasChordMods() const { return needCtrl || needAlt || needShift || needSuper; }
+
+    bool sameSingleKey(const ParsedHotkey &other) const {
+        return valid() && other.valid() && !hasChordMods() && !other.hasChordMods() && keyCode == other.keyCode;
+    }
+
+    bool matchesDown(int code, const ModState &mods) const {
+        if (!valid() || code != keyCode) return false;
+        if (isModifierOnly) {
+            // Single modifier trigger: require no OTHER modifier family held.
+            const bool otherCtrl = (code != KEY_LEFTCTRL && code != KEY_RIGHTCTRL) && mods.ctrl;
+            const bool otherAlt = (code != KEY_LEFTALT && code != KEY_RIGHTALT) && mods.alt;
+            const bool otherShift = (code != KEY_LEFTSHIFT && code != KEY_RIGHTSHIFT) && mods.shift;
+            const bool otherSuper = (code != KEY_LEFTMETA && code != KEY_RIGHTMETA) && mods.super;
+            return !otherCtrl && !otherAlt && !otherShift && !otherSuper;
+        }
+        return mods.ctrl == needCtrl && mods.alt == needAlt && mods.shift == needShift && mods.super == needSuper;
+    }
+};
+
+inline bool isEvdevModifierCode(int code) {
+    return code == KEY_LEFTCTRL || code == KEY_RIGHTCTRL
+        || code == KEY_LEFTALT || code == KEY_RIGHTALT
+        || code == KEY_LEFTSHIFT || code == KEY_RIGHTSHIFT
+        || code == KEY_LEFTMETA || code == KEY_RIGHTMETA;
+}
+
+inline int domCodeToEvdev(const QString &code) {
+    if (code == QStringLiteral("ControlLeft")) return KEY_LEFTCTRL;
+    if (code == QStringLiteral("ControlRight")) return KEY_RIGHTCTRL;
+    if (code == QStringLiteral("AltLeft")) return KEY_LEFTALT;
+    if (code == QStringLiteral("AltRight")) return KEY_RIGHTALT;
+    if (code == QStringLiteral("ShiftLeft")) return KEY_LEFTSHIFT;
+    if (code == QStringLiteral("ShiftRight")) return KEY_RIGHTSHIFT;
+    if (code == QStringLiteral("MetaLeft")) return KEY_LEFTMETA;
+    if (code == QStringLiteral("MetaRight")) return KEY_RIGHTMETA;
+
+    if (code == QStringLiteral("Space")) return KEY_SPACE;
+    if (code == QStringLiteral("Tab")) return KEY_TAB;
+    if (code == QStringLiteral("CapsLock")) return KEY_CAPSLOCK;
+    if (code == QStringLiteral("Insert")) return KEY_INSERT;
+    if (code == QStringLiteral("Delete")) return KEY_DELETE;
+    if (code == QStringLiteral("Home")) return KEY_HOME;
+    if (code == QStringLiteral("End")) return KEY_END;
+    if (code == QStringLiteral("PageUp")) return KEY_PAGEUP;
+    if (code == QStringLiteral("PageDown")) return KEY_PAGEDOWN;
+    if (code == QStringLiteral("Pause")) return KEY_PAUSE;
+    if (code == QStringLiteral("ScrollLock")) return KEY_SCROLLLOCK;
+    if (code == QStringLiteral("PrintScreen")) return KEY_SYSRQ;
+    if (code == QStringLiteral("Backquote")) return KEY_GRAVE;
+    if (code == QStringLiteral("Minus")) return KEY_MINUS;
+    if (code == QStringLiteral("Equal")) return KEY_EQUAL;
+    if (code == QStringLiteral("BracketLeft")) return KEY_LEFTBRACE;
+    if (code == QStringLiteral("BracketRight")) return KEY_RIGHTBRACE;
+    if (code == QStringLiteral("Backslash")) return KEY_BACKSLASH;
+    if (code == QStringLiteral("Semicolon")) return KEY_SEMICOLON;
+    if (code == QStringLiteral("Quote")) return KEY_APOSTROPHE;
+    if (code == QStringLiteral("Comma")) return KEY_COMMA;
+    if (code == QStringLiteral("Period")) return KEY_DOT;
+    if (code == QStringLiteral("Slash")) return KEY_SLASH;
+
+    static const int fKeys[20] = {
+        KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10,
+        KEY_F11, KEY_F12, KEY_F13, KEY_F14, KEY_F15, KEY_F16, KEY_F17, KEY_F18, KEY_F19, KEY_F20,
+    };
+    if (code.startsWith(QLatin1Char('F')) && code.size() <= 3) {
+        bool ok = false;
+        const int n = code.mid(1).toInt(&ok);
+        if (ok && n >= 1 && n <= 20) return fKeys[n - 1];
+    }
+
+    static const int alphaKeys[26] = {
+        KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I, KEY_J,
+        KEY_K, KEY_L, KEY_M, KEY_N, KEY_O, KEY_P, KEY_Q, KEY_R, KEY_S, KEY_T,
+        KEY_U, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z,
+    };
+    if (code.startsWith(QStringLiteral("Key")) && code.size() == 4) {
+        const char ch = code.at(3).toLatin1();
+        if (ch >= 'A' && ch <= 'Z') return alphaKeys[ch - 'A'];
+    }
+
+    static const int digitKeys[10] = {
+        KEY_0, KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9,
+    };
+    if (code.startsWith(QStringLiteral("Digit")) && code.size() == 6) {
+        const char ch = code.at(5).toLatin1();
+        if (ch >= '0' && ch <= '9') return digitKeys[ch - '0'];
+    }
     return -1;
+}
+
+inline ParsedHotkey parseHotkeySpec(const QString &name) {
+    ParsedHotkey hk;
+    if (name.isEmpty() || name == QStringLiteral("off")) return hk;
+
+    // Presets
+    if (name == QStringLiteral("f5")) { hk.keyCode = KEY_F5; return hk; }
+    if (name == QStringLiteral("right_control")) { hk.keyCode = KEY_RIGHTCTRL; hk.isModifierOnly = true; return hk; }
+    if (name == QStringLiteral("right_option")) { hk.keyCode = KEY_RIGHTALT; hk.isModifierOnly = true; return hk; }
+    if (name == QStringLiteral("left_option")) { hk.keyCode = KEY_LEFTALT; hk.isModifierOnly = true; return hk; }
+    if (name == QStringLiteral("right_command")) { hk.keyCode = KEY_RIGHTMETA; hk.isModifierOnly = true; return hk; }
+    if (name == QStringLiteral("fn")) { hk.keyCode = KEY_FN; return hk; }
+    if (name == QStringLiteral("option+space")) { hk.keyCode = KEY_SPACE; hk.needAlt = true; return hk; }
+    if (name == QStringLiteral("option+h")) { hk.keyCode = KEY_H; hk.needAlt = true; return hk; }
+    if (name == QStringLiteral("option+v")) { hk.keyCode = KEY_V; hk.needAlt = true; return hk; }
+    if (name == QStringLiteral("double_f5")) { hk.keyCode = KEY_F5; hk.isDoubleTap = true; return hk; }
+    if (name == QStringLiteral("double_right_control")) { hk.keyCode = KEY_RIGHTCTRL; hk.isModifierOnly = true; hk.isDoubleTap = true; return hk; }
+    if (name == QStringLiteral("double_right_option")) { hk.keyCode = KEY_RIGHTALT; hk.isModifierOnly = true; hk.isDoubleTap = true; return hk; }
+
+    // Custom format: `custom:<spec>` or `double:custom:<singleKey>`
+    QString raw;
+    if (name.startsWith(QStringLiteral("double:custom:"))) {
+        hk.isDoubleTap = true;
+        raw = name.mid(14);
+    } else if (name.startsWith(QStringLiteral("custom:"))) {
+        raw = name.mid(7);
+    } else {
+        return hk;
+    }
+
+    const QStringList parts = raw.split(QLatin1Char('+'), Qt::SkipEmptyParts);
+    if (parts.isEmpty()) return hk;
+    const int base = domCodeToEvdev(parts.last());
+    if (base < 0) return hk;
+    hk.keyCode = base;
+    if (parts.size() == 1) {
+        hk.isModifierOnly = isEvdevModifierCode(base);
+        return hk;
+    }
+    for (int i = 0; i < parts.size() - 1; ++i) {
+        const QString &m = parts.at(i);
+        if (m == QStringLiteral("Ctrl")) hk.needCtrl = true;
+        else if (m == QStringLiteral("Alt")) hk.needAlt = true;
+        else if (m == QStringLiteral("Shift")) hk.needShift = true;
+        else if (m == QStringLiteral("Super")) hk.needSuper = true;
+    }
+    return hk;
 }
 
 class GlobalInputMonitor : public QObject {
 public:
-    std::function<void(int, bool)> onKeyDown;
+    std::function<void(int, ModState)> onKeyDown;
     std::function<void(int)> onKeyUp;
     std::function<void(QString)> onControlCommand;
+
     explicit GlobalInputMonitor(QObject *parent = nullptr) : QObject(parent) {
         setupControlSocket();
         scanKeyboards();
@@ -107,27 +254,43 @@ private:
         }
     }
 
+    ModState currentMods() const {
+        return ModState{
+            leftCtrl_ || rightCtrl_,
+            leftAlt_ || rightAlt_,
+            leftShift_ || rightShift_,
+            leftSuper_ || rightSuper_,
+        };
+    }
+
+    void updateModifier(int code, bool down) {
+        if (code == KEY_LEFTCTRL) leftCtrl_ = down;
+        else if (code == KEY_RIGHTCTRL) rightCtrl_ = down;
+        else if (code == KEY_LEFTALT) leftAlt_ = down;
+        else if (code == KEY_RIGHTALT) rightAlt_ = down;
+        else if (code == KEY_LEFTSHIFT) leftShift_ = down;
+        else if (code == KEY_RIGHTSHIFT) rightShift_ = down;
+        else if (code == KEY_LEFTMETA) leftSuper_ = down;
+        else if (code == KEY_RIGHTMETA) rightSuper_ = down;
+    }
+
     void readEvents(int fd) {
         struct input_event ev{};
         while (true) {
             const ssize_t n = ::read(fd, &ev, sizeof(ev));
             if (n != static_cast<ssize_t>(sizeof(ev))) break;
             if (ev.type != EV_KEY) continue;
-            if (ev.code == KEY_LEFTALT || ev.code == KEY_RIGHTALT) {
-                if (ev.value == 1) altHeld_ = true;
-                else if (ev.value == 0) altHeld_ = false;
-            }
+            const int code = static_cast<int>(ev.code);
             if (ev.value == 1) {
-                if (onKeyDown) onKeyDown(static_cast<int>(ev.code), altHeld_);
+                updateModifier(code, true);
+                if (onKeyDown) onKeyDown(code, currentMods());
             } else if (ev.value == 0) {
-                if (onKeyUp) onKeyUp(static_cast<int>(ev.code));
+                updateModifier(code, false);
+                if (onKeyUp) onKeyUp(code);
             }
-            // Ignore ev.value == 2 (auto-repeat).
         }
     }
 
-    // Allows KDE Global Shortcuts (or CLI: `echo toggle | socat - UNIX-CONNECT:~/.dsh/voice-enhance/control.sock`)
-    // to trigger Saylo even if the user hasn't joined the `input` group yet.
     void setupControlSocket() {
         const QString base = QDir::homePath() + QStringLiteral("/.dsh/voice-enhance");
         QDir().mkpath(base);
@@ -148,7 +311,10 @@ private:
 
     std::vector<Device> devices_;
     QTimer rescanTimer_;
-    bool altHeld_ = false;
+    bool leftCtrl_ = false, rightCtrl_ = false;
+    bool leftAlt_ = false, rightAlt_ = false;
+    bool leftShift_ = false, rightShift_ = false;
+    bool leftSuper_ = false, rightSuper_ = false;
     QLocalServer server_;
     QString socketPath_;
 };
