@@ -128,7 +128,8 @@ public:
 
     static bool isTerminalApp(const std::string &appHint) {
         const std::string low = toLower(appHint);
-        return containsAny(low, {"windowsterminal", "wt.exe", "cmd.exe", "powershell", "pwsh", "mintty", "alacritty", "wezterm", "kitty", "conemu"});
+        // cmd.exe, powershell and Windows Terminal accept Ctrl+V natively; only POSIX-style terminals need Ctrl+Shift+V.
+        return containsAny(low, {"mintty", "alacritty", "wezterm", "kitty", "conemu"});
     }
 
     static bool copyToClipboard(HWND owner, const std::string &text) {
@@ -136,23 +137,50 @@ public:
         return lock.open && writeText(utf8ToWide(text));
     }
 
+    static INPUT makeKeyInput(WORD vk, DWORD flags) {
+        INPUT in{};
+        in.type = INPUT_KEYBOARD;
+        in.ki.wVk = vk;
+        in.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+        in.ki.dwFlags = flags;
+        in.ki.dwExtraInfo = kSayloInjectedTag;
+        return in;
+    }
+
+    // Neutralizes Windows SC_KEYMENU menu-bar activation after tapping a bare Alt key.
+    static void suppressAltMenuActivation() {
+        INPUT seq[2] = { makeKeyInput(0xE8, 0), makeKeyInput(0xE8, KEYEVENTF_KEYUP) };
+        SendInput(2, seq, sizeof(INPUT));
+    }
+
     static bool sendKeyChord(WORD vkKey, bool withShift) {
-        INPUT inputs[8]{};
-        int n = 0;
-        auto push = [&](WORD vk, DWORD flags) {
-            inputs[n].type = INPUT_KEYBOARD;
-            inputs[n].ki.wVk = vk;
-            inputs[n].ki.dwFlags = flags;
-            inputs[n].ki.dwExtraInfo = kSayloInjectedTag;
-            ++n;
-        };
-        push(VK_CONTROL, 0);
-        if (withShift) push(VK_SHIFT, 0);
-        push(vkKey, 0);
-        push(vkKey, KEYEVENTF_KEYUP);
-        if (withShift) push(VK_SHIFT, KEYEVENTF_KEYUP);
-        push(VK_CONTROL, KEYEVENTF_KEYUP);
-        return SendInput(static_cast<UINT>(n), inputs, sizeof(INPUT)) == static_cast<UINT>(n);
+        // Wait briefly if the user is still lifting Right/Left Alt so apps never receive Ctrl+Alt+V.
+        const auto waitEnd = GetTickCount64() + 140;
+        while (((GetAsyncKeyState(VK_MENU) & 0x8000) != 0 || (GetAsyncKeyState(VK_RMENU) & 0x8000) != 0)
+               && GetTickCount64() < waitEnd) {
+            Sleep(10);
+        }
+        INPUT down[2]{};
+        int nd = 0;
+        down[nd++] = makeKeyInput(VK_CONTROL, 0);
+        if (withShift) down[nd++] = makeKeyInput(VK_SHIFT, 0);
+        if (SendInput(static_cast<UINT>(nd), down, sizeof(INPUT)) != static_cast<UINT>(nd)) return false;
+        Sleep(12);
+
+        INPUT keyDown = makeKeyInput(vkKey, 0);
+        const bool okKeyDown = SendInput(1, &keyDown, sizeof(INPUT)) == 1;
+        Sleep(12);
+
+        INPUT keyUp = makeKeyInput(vkKey, KEYEVENTF_KEYUP);
+        const bool okKeyUp = SendInput(1, &keyUp, sizeof(INPUT)) == 1;
+        Sleep(8);
+
+        INPUT up[2]{};
+        int nu = 0;
+        if (withShift) up[nu++] = makeKeyInput(VK_SHIFT, KEYEVENTF_KEYUP);
+        up[nu++] = makeKeyInput(VK_CONTROL, KEYEVENTF_KEYUP);
+        const bool okModsUp = SendInput(static_cast<UINT>(nu), up, sizeof(INPUT)) == static_cast<UINT>(nu);
+        return okKeyDown && okKeyUp && okModsUp;
     }
 
     static WinContext captureContext() {
@@ -266,14 +294,23 @@ public:
     }
 
     static PasteResult pasteText(HWND owner, const std::string &text, const WinContext &ctx, DWORD targetPid) {
-        DWORD sequence;
+        const std::wstring wide = utf8ToWide(text);
         {
             ClipboardLock lock(owner);
-            if (!lock.open || !writeText(utf8ToWide(text))) return {false, "failed", "写入剪贴板失败"};
-            sequence = GetClipboardSequenceNumber();
+            if (!lock.open || !writeText(wide)) return {false, "failed", "写入剪贴板失败"};
         }
-        Sleep(35);
-        if (!sequence || sequence != GetClipboardSequenceNumber()) return {false, "failed", "剪贴板内容已更改"};
+        // Read sequence number AFTER CloseClipboard() (CloseClipboard synthesizes CF_TEXT/CF_LOCALE
+        // and bumps the sequence counter on Windows). If a clipboard monitor bumps the counter again
+        // during the brief settle window, verify the actual clipboard text before aborting.
+        const DWORD sequence = GetClipboardSequenceNumber();
+        Sleep(25);
+        if (sequence != GetClipboardSequenceNumber()) {
+            std::wstring current;
+            ClipboardLock lock(owner);
+            if (!lock.open || !readText(current) || current != wide) {
+                return {false, "failed", "剪贴板内容已更改"};
+            }
+        }
         const DWORD foreground = windowPid(GetForegroundWindow());
         if (!targetPid || foreground != targetPid || (ctx.pid && targetPid != ctx.pid) ||
             !sendKeyChord('V', isTerminalApp(ctx.appName))) return {true, "clipboard", {}};

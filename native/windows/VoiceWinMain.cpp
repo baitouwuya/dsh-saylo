@@ -363,9 +363,11 @@ private:
         if (press) return intercept;
         press = vk;
         if (session_ == Session::Idle) {
+            if (vk == VK_RMENU || vk == VK_LMENU) WinClipboardAndContext::suppressAltMenuActivation();
             pressedAtMs_ = now;
             startCapture(binding);
         } else if (session_ == Session::Recording && owner_ == binding) {
+            if (vk == VK_RMENU || vk == VK_LMENU) WinClipboardAndContext::suppressAltMenuActivation();
             if (primary && sharedHistory && directive_ == Directive::None && now - pressedAtMs_ < 420) {
                 cancelActive(true, false);
                 toggleHistory();
