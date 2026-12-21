@@ -83,7 +83,6 @@ import CoreGraphics
               target.processIdentifier == targetPid, board.changeCount == saved.count else {
             return completion(nil)
         }
-        let keyDowns = CGEventSource.counterForEventType(.hidSystemState, eventType: .keyDown)
         let clicks = CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown)
         for event in [down, up] {
             event.flags = .maskCommand
@@ -92,6 +91,8 @@ import CoreGraphics
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(90)) {
             // NSPasteboard has no mandatory writer PID. Accept just one text copy
             // from the same foreground context; honor source tags when provided.
+            // Do not compare keyDown counters here: holding F5 generates macOS key-repeat
+            // events throughout this 90ms window, which would falsely reject valid probes.
             let probeCount = self.board.changeCount
             guard probeCount == saved.count + 1, self.pending == nil,
                   let items = self.board.pasteboardItems, items.count == 1,
@@ -101,7 +102,6 @@ import CoreGraphics
             let origin = items[0].string(forType: .init("org.nspasteboard.source"))
             guard origin == nil || origin == target.bundleIdentifier,
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPid,
-                  CGEventSource.counterForEventType(.hidSystemState, eventType: .keyDown) == keyDowns,
                   CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) == clicks,
                   self.restore(saved.items, replacing: probeCount) else {
                 return completion(nil)

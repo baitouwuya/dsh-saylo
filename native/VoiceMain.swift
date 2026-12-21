@@ -496,7 +496,7 @@ import IOKit.hidsystem
     }
 
     private func isActive(_ s: String) -> Bool {
-        ["preparing", "listening", "dictating", "transcribing", "polishing", "executing", "steering"].contains(s)
+        ["preparing", "directive", "listening", "dictating", "transcribing", "polishing", "executing", "steering"].contains(s)
     }
 
     private func render(immediateHide: Bool = false) {
