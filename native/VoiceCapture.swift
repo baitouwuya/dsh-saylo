@@ -206,7 +206,7 @@ final class VoiceTapConverter: @unchecked Sendable {
     private var engine: AVAudioEngine?
     private var opening = false
     private(set) var hasLiveAudio = false
-    var isReady: Bool { engine != nil && hasLiveAudio }
+    var isReady: Bool { engine?.isRunning == true && hasLiveAudio }
     private var engineEpoch: UInt64 = 0
     private var observer: NSObjectProtocol?
     private var samples = VoicePCM()
@@ -281,7 +281,16 @@ final class VoiceTapConverter: @unchecked Sendable {
         open()
     }
 
+    func handleSystemWake() {
+        guard press == nil else { return }
+        if opening || (engine != nil && (engine?.isRunning != true || !hasLiveAudio)) {
+            close()
+            if keepWarm && Self.micStatus == "authorized" { open() }
+        }
+    }
+
     private func open() {
+        if let existing = engine, !existing.isRunning { close() }
         guard engine == nil, !opening else { return }
         opening = true
         let epoch = engineEpoch

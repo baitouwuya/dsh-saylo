@@ -11,6 +11,7 @@
 #include <QStringList>
 #include <QTimer>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -186,9 +187,12 @@ public:
     std::function<void(int, int, ModState, qint64)> onKeyDown;
     std::function<void(int, int, qint64)> onKeyUp;
     std::function<void(int)> onDeviceRemoved;
+    std::function<void()> onSystemWake;
     std::function<void(QString)> onControlCommand;
 
     explicit GlobalInputMonitor(QObject *parent = nullptr) : QObject(parent) {
+        lastWall_ = std::chrono::system_clock::now();
+        lastMono_ = std::chrono::steady_clock::now();
         setupControlSocket();
         scanKeyboards();
         rescanTimer_.setInterval(4000);
@@ -285,7 +289,22 @@ private:
     }
 
     void scanKeyboards() {
-        pruneDeadDevices();
+        const auto nowWall = std::chrono::system_clock::now();
+        const auto nowMono = std::chrono::steady_clock::now();
+        const auto wallDeltaMs = std::chrono::duration_cast<std::chrono::milliseconds>(nowWall - lastWall_).count();
+        const auto monoDeltaMs = std::chrono::duration_cast<std::chrono::milliseconds>(nowMono - lastMono_).count();
+        lastWall_ = nowWall;
+        lastMono_ = nowMono;
+        const bool wokeFromSleep = (wallDeltaMs - monoDeltaMs) > 10000;
+        if (wokeFromSleep) {
+            closeDevices();
+            leftCtrl_ = rightCtrl_ = false;
+            leftAlt_ = rightAlt_ = false;
+            leftShift_ = rightShift_ = false;
+            leftSuper_ = rightSuper_ = false;
+        } else {
+            pruneDeadDevices();
+        }
         QDir dir(QStringLiteral("/dev/input"));
         const QStringList entries = dir.entryList({QStringLiteral("event*")}, QDir::System | QDir::Readable);
         for (const QString &entry : entries) {
@@ -306,6 +325,10 @@ private:
             auto *notifier = new QSocketNotifier(fd, QSocketNotifier::Read, this);
             connect(notifier, &QSocketNotifier::activated, this, [this, fd]() { readEvents(fd); });
             devices_.push_back(Device{fd, path, notifier});
+        }
+        if (wokeFromSleep) {
+            syncModifiersFromHardware();
+            if (onSystemWake) onSystemWake();
         }
     }
 
@@ -433,6 +456,8 @@ private:
 
     std::vector<Device> devices_;
     QTimer rescanTimer_;
+    std::chrono::system_clock::time_point lastWall_{};
+    std::chrono::steady_clock::time_point lastMono_{};
     bool leftCtrl_ = false, rightCtrl_ = false;
     bool leftAlt_ = false, rightAlt_ = false;
     bool leftShift_ = false, rightShift_ = false;

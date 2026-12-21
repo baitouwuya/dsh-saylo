@@ -118,8 +118,22 @@ public:
             if (secondaryPress_.fd == fd) secondaryPress_ = {};
             if (ownerFd_ == fd) cancelActive(true);
         };
+        input_.onSystemWake = [this]() {
+            primaryPress_ = {};
+            secondaryPress_ = {};
+            if (session_ == Session::Submitting) cancelActive(true, false);
+        };
         input_.onControlCommand = [this](QString cmd) { handleControlCommand(cmd); };
         reparseHotkeys();
+
+        watchdogTimer_.setInterval(15000);
+        QObject::connect(&watchdogTimer_, &QTimer::timeout, &capture_, [this]() {
+            if (session_ == Session::Submitting && submittingSinceMs_ > 0
+                && QDateTime::currentMSecsSinceEpoch() - submittingSinceMs_ >= 90000) {
+                cancelActive(true, false);
+            }
+        });
+        watchdogTimer_.start();
 
         tailTimer_.setSingleShot(true);
         tailTimer_.setTimerType(Qt::PreciseTimer);
@@ -477,6 +491,7 @@ private:
     void submitRecording() {
         const auto result = capture_.finishRecording();
         session_ = Session::Submitting;
+        submittingSinceMs_ = QDateTime::currentMSecsSinceEpoch();
         const bool selectionDirect = directive_ == Directive::Selection;
         if (result.fullPcm.isEmpty() || (selectionDirect && settings_.cancelEmptyDirective
                                         && AudioCapture::computeRms(result.fullPcm) < 0.008)) {
@@ -498,6 +513,7 @@ private:
 
     void releaseOwnership() {
         session_ = Session::Idle;
+        submittingSinceMs_ = 0;
         activeHoldId_.clear();
         ownerFd_ = -1;
         directive_ = Directive::None;
@@ -537,10 +553,12 @@ private:
     QTimer tailTimer_;
     QTimer holdThresholdTimer_;
     QTimer readyCueTimer_;
+    QTimer watchdogTimer_;
     QSocketNotifier *stdinNotifier_ = nullptr;
     QByteArray stdinBuf_;
 
     Session session_ = Session::Idle;
+    qint64 submittingSinceMs_ = 0;
     Directive directive_ = Directive::None;
     Binding owner_ = Binding::Socket;
     int ownerFd_ = -1;

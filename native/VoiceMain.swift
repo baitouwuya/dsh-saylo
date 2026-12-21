@@ -131,6 +131,10 @@ import IOKit.hidsystem
     private var feedback: String?
     private var feedbackTimer: Timer?
     private var hideTimer: Timer?
+    private var healthTimer: Timer?
+    private var wakeObservers: [NSObjectProtocol] = []
+    private var unlockObserver: NSObjectProtocol?
+    private var activeStateSince: TimeInterval = 0
     private var wasActive = false
     private var activeCardCaptureId: String?
     private var dismissedCardCaptureId: String?
@@ -175,6 +179,7 @@ import IOKit.hidsystem
             self.lastAutoFinishAt = ProcessInfo.processInfo.systemUptime
             self.release(active)
         }
+        installLifecycleGuards()
         send(["type": "ready", "pid": ProcessInfo.processInfo.processIdentifier,
               "accessibility": AXIsProcessTrusted(), "micStatus": VoiceCapture.micStatus])
         DispatchQueue.global().async {
@@ -186,10 +191,83 @@ import IOKit.hidsystem
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        healthTimer?.invalidate()
+        healthTimer = nil
+        for obs in wakeObservers { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
+        wakeObservers.removeAll()
+        if let unlockObserver {
+            DistributedNotificationCenter.default().removeObserver(unlockObserver)
+            self.unlockObserver = nil
+        }
         unmonitor()
         cooldown?.cancel()
         paste.restore()
         capture.shutdown()
+    }
+
+    private func installLifecycleGuards() {
+        let ws = NSWorkspace.shared.notificationCenter
+        let names: [Notification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification,
+        ]
+        wakeObservers = names.map { name in
+            ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.recoverAfterWake() }
+            }
+        }
+        unlockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.recoverAfterWake() }
+        }
+        let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.runHealthCheck() }
+        }
+        timer.tolerance = 5
+        healthTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func recoverAfterWake() {
+        swallowEscapeUp = false
+        swallowDoubleTapUp = false
+        capture.handleSystemWake()
+        if source == nil && !releasing && ["listening", "dictating", "transcribing", "polishing"].contains(state) {
+            state = "idle"
+            activeStateSince = 0
+            dictationFlow = false
+            livePartial = ""
+            render(immediateHide: true)
+        }
+        if enabled { monitor() }
+        refreshWarmth()
+    }
+
+    private func runHealthCheck() {
+        let now = ProcessInfo.processInfo.systemUptime
+        if source == nil && !releasing && ["listening", "dictating", "transcribing", "polishing"].contains(state),
+           activeStateSince > 0, now - activeStateSince >= 90 {
+            state = "idle"
+            activeStateSince = 0
+            dictationFlow = false
+            livePartial = ""
+            render(immediateHide: true)
+        }
+        guard enabled, !noKeys || source == "button" || isActive(state) else { return }
+        if let tap = keyTap {
+            if !CFMachPortIsValid(tap) {
+                monitor()
+            } else if !CGEvent.tapIsEnabled(tap: tap) {
+                CGEvent.tapEnable(tap: tap, enable: true)
+                if !CGEvent.tapIsEnabled(tap: tap) { monitor() }
+            }
+        } else {
+            monitor()
+        }
     }
 
     // All senders are MainActor-isolated; never yield between parts of a frame.
@@ -338,6 +416,11 @@ import IOKit.hidsystem
             let prevState = state
             let prevTranscript = transcript
             state = msg["state"] as? String ?? "idle"
+            if ["listening", "dictating", "transcribing", "polishing"].contains(state) {
+                activeStateSince = ProcessInfo.processInfo.systemUptime
+            } else {
+                activeStateSince = 0
+            }
             problem = msg["error"] as? String ?? ""
             transcript = msg["lastTranscript"] as? String ?? ""
             if source == nil && !["transcribing", "polishing"].contains(state) {
@@ -348,7 +431,7 @@ import IOKit.hidsystem
             // Do not let an idle status immediately collapse an open Dynamic Island Result Card.
             if panel.isShowingResultCard && source == nil && state == "idle" && problem.isEmpty { return }
             if ["executing", "steering", "listening"].contains(state) { dictationFlow = false }
-            else if ["polishing", "pasted", "copied"].contains(state) { dictationFlow = true }
+            else if ["dictating", "polishing", "pasted", "copied"].contains(state) || (state == "error" && approval == nil && intent == "dictation") { dictationFlow = true }
             if ["pasted", "copied"].contains(state) && !["pasted", "copied"].contains(prevState) {
                 sound.play(.done)
             }
@@ -480,20 +563,23 @@ import IOKit.hidsystem
             let fallback = !transcript.isEmpty ? transcript : (!livePartial.isEmpty ? livePartial : "聆听中…")
             barContent = (fallback, true)
         }
+        hideTimer?.invalidate()
+        hideTimer = nil
+        let shouldShow = enabled && (approval != nil || feedback != nil || isActive(effective)
+            || effective == "pasted" || effective == "copied" || effective == "error"
+            || (!immediateHide && wasActive))
+        guard shouldShow else {
+            wasActive = false
+            dictationFlow = false
+            panel.show(false)
+            return
+        }
         panel.approval(approval, hint: feedback ?? (voiceApproval ? "点击按钮，或按住 " + approvalKey + " 说「允许 / 拒绝」" : "请选择授权范围")) { [weak self] id, option in
             guard self?.approval?.id == id else { return }
             self?.send(["type": "approval_action", "requestId": id, "optionId": option])
         }
         panel.update(state: effective, hint: approval == nil ? feedback ?? hint : hint,
                      dictationBar: useDictationBar, barText: barContent.0, barMuted: barContent.1, barBadge: dirBadge)
-        hideTimer?.invalidate()
-        hideTimer = nil
-        guard enabled else {
-            wasActive = false
-            dictationFlow = false
-            panel.show(false)
-            return
-        }
         if approval != nil || feedback != nil || isActive(effective) {
             wasActive = true
             panel.show(true)
@@ -515,12 +601,6 @@ import IOKit.hidsystem
                     self.panel.show(false)
                 }
             }
-            return
-        }
-        if immediateHide || !wasActive {
-            wasActive = false
-            dictationFlow = false
-            panel.show(false)
             return
         }
         wasActive = false
@@ -624,6 +704,7 @@ import IOKit.hidsystem
             let silentDirect = selectionDirect && cancelEmptyDirective && (result == nil || !Self.hasSpeechEnergy(result!.full))
             if let result, !silentDirect {
                 state = "transcribing"
+                activeStateSince = ProcessInfo.processInfo.systemUptime
                 var event: [String: Any] = ["type": "ptt_audio", "holdId": holdId, "pcmBase64": result.full.base64EncodedString(),
                                             "durationMs": result.full.count / 32, "sampleRate": 16000]
                 if !result.tail.isEmpty { event["tailPcmBase64"] = result.tail.base64EncodedString() }
@@ -668,7 +749,9 @@ import IOKit.hidsystem
     }
 
     private func fail(_ code: String, _ detail: String) {
+        let wasDictation = dictationFlow || intent == "dictation"
         cancel(code, notify: false)
+        dictationFlow = wasDictation && approval == nil
         state = "error"
         problem = detail
         render()
@@ -773,6 +856,7 @@ import IOKit.hidsystem
                     }
                 }
             case .failed(let err):
+                self.dictationFlow = true
                 self.problem = err
                 self.state = "error"
                 self.render()

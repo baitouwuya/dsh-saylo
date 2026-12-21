@@ -6,6 +6,7 @@
 #include "VoiceWinSound.h"
 
 #include <atomic>
+#include <chrono>
 #include <process.h>
 #include <mutex>
 #include <queue>
@@ -28,6 +29,10 @@ constexpr UINT_PTR kTimerHoldThreshold = 1;
 constexpr UINT_PTR kTimerReadyCue = 2;
 constexpr UINT_PTR kTimerFinishTail = 3;
 constexpr UINT kHoldMs = 350;
+constexpr UINT kWmWtsSessionChange = 0x02B1;
+constexpr WPARAM kWtsSessionUnlock = 0x8;
+constexpr WPARAM kWtsSessionLock = 0x7;
+constexpr DWORD kNotifyForThisSession = 0;
 
 struct Settings {
     bool enabled = true;
@@ -56,14 +61,18 @@ public:
 
     bool init(HINSTANCE hInst) {
         instance = this;
+        hInst_ = hInst;
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = msgWndProc;
         wc.hInstance = hInst;
         wc.lpszClassName = L"DshSayloWinBridge";
         RegisterClassExW(&wc);
-        msgHwnd_ = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInst, this);
+        // Hidden top-level tool window receives WM_POWERBROADCAST and WM_WTSSESSION_CHANGE
+        // (HWND_MESSAGE windows do not receive system broadcast messages).
+        msgHwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, hInst, this);
         if (!msgHwnd_) return false;
+        registerSessionNotifications();
 
         pill_.create(hInst);
         resultCard_.create(hInst);
@@ -98,7 +107,9 @@ public:
         };
 
         reparseHotkeys();
-        kbHook_ = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardProc, hInst, 0);
+        reinstallKeyboardHook();
+        lastWallCheck_ = std::chrono::system_clock::now();
+        lastTickCheckMs_ = GetTickCount64();
         SetTimer(msgHwnd_, kTimerIdleCooldown, 15000, nullptr);
 
         stdinThread_ = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, readStdin, this, 0, nullptr));
@@ -112,6 +123,7 @@ public:
 
     ~VoiceWinBridge() {
         if (kbHook_) UnhookWindowsHookEx(kbHook_);
+        unregisterSessionNotifications();
         capture_.stopStream(); // includes smart/always pre-roll, even when idle
         if (stdinThread_) {
             stopping_ = true;
@@ -493,6 +505,7 @@ private:
         KillTimer(msgHwnd_, timer);
         const auto res = capture_.finishRecording();
         lastActivityMs_ = GetTickCount64();
+        submittingSinceMs_ = lastActivityMs_;
         session_ = Session::Submitting;
         const bool selectionDirect = directive_ == Directive::Selection;
         if (res.fullPcm.empty() || (selectionDirect && settings_.cancelEmptyDirective && AudioCapture::computeRms(res.fullPcm) < 0.008)) {
@@ -512,7 +525,62 @@ private:
 
     void releaseOwnership() {
         session_ = Session::Idle;
+        submittingSinceMs_ = 0;
         directive_ = Directive::None;
+    }
+
+    void registerSessionNotifications() {
+        wtsLib_ = LoadLibraryW(L"wtsapi32.dll");
+        if (!wtsLib_) return;
+        using RegisterFn = BOOL(WINAPI *)(HWND, DWORD);
+        const auto proc = GetProcAddress(wtsLib_, "WTSRegisterSessionNotification");
+        if (!proc) return;
+        const auto fn = reinterpret_cast<RegisterFn>(reinterpret_cast<void *>(proc));
+        wtsRegistered_ = fn(msgHwnd_, kNotifyForThisSession) != FALSE;
+    }
+
+    void unregisterSessionNotifications() {
+        if (wtsRegistered_ && wtsLib_ && msgHwnd_) {
+            using UnregisterFn = BOOL(WINAPI *)(HWND);
+            if (const auto proc = GetProcAddress(wtsLib_, "WTSUnRegisterSessionNotification")) {
+                const auto fn = reinterpret_cast<UnregisterFn>(reinterpret_cast<void *>(proc));
+                fn(msgHwnd_);
+            }
+            wtsRegistered_ = false;
+        }
+        if (wtsLib_) {
+            FreeLibrary(wtsLib_);
+            wtsLib_ = nullptr;
+        }
+    }
+
+    void reinstallKeyboardHook() {
+        if (kbHook_) {
+            UnhookWindowsHookEx(kbHook_);
+            kbHook_ = nullptr;
+        }
+        if (hInst_) kbHook_ = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardProc, hInst_, 0);
+    }
+
+    void syncModifiersFromHardware() {
+        leftCtrl_ = (GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
+        rightCtrl_ = (GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0;
+        leftAlt_ = (GetAsyncKeyState(VK_LMENU) & 0x8000) != 0;
+        rightAlt_ = (GetAsyncKeyState(VK_RMENU) & 0x8000) != 0;
+        leftShift_ = (GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0;
+        rightShift_ = (GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0;
+        leftWin_ = (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0;
+        rightWin_ = (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+    }
+
+    void recoverAfterWake() {
+        primaryPress_ = 0;
+        secondaryPress_ = 0;
+        syncModifiersFromHardware();
+        reinstallKeyboardHook();
+        if (session_ == Session::Submitting) cancelActive(true, false);
+        lastWallCheck_ = std::chrono::system_clock::now();
+        lastTickCheckMs_ = GetTickCount64();
     }
 
     void cancelActive(bool notifyHost, bool playCue = true) {
@@ -590,6 +658,16 @@ private:
             case WM_SAYLO_STDIN_EOF:
                 PostQuitMessage(0);
                 return 0;
+            case WM_POWERBROADCAST:
+                if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
+                    self->recoverAfterWake();
+                }
+                return TRUE;
+            case kWmWtsSessionChange:
+                if (wp == kWtsSessionUnlock || wp == kWtsSessionLock) {
+                    self->recoverAfterWake();
+                }
+                return 0;
             case WM_TIMER:
                 if (wp == self->timerId(kTimerHoldThreshold)) {
                     KillTimer(hwnd, wp);
@@ -605,7 +683,19 @@ private:
                 }
                 if (wp == self->timerId(kTimerFinishTail)) { self->completeTailFinish(wp); return 0; }
                 if (wp == kTimerIdleCooldown) {
-                    self->capture_.maybeIdleCooldown(GetTickCount64() - self->lastActivityMs_);
+                    const uint64_t nowTick = GetTickCount64();
+                    const auto nowWall = std::chrono::system_clock::now();
+                    const auto wallDeltaMs = std::chrono::duration_cast<std::chrono::milliseconds>(nowWall - self->lastWallCheck_).count();
+                    const int64_t tickDeltaMs = static_cast<int64_t>(nowTick - self->lastTickCheckMs_);
+                    self->lastWallCheck_ = nowWall;
+                    self->lastTickCheckMs_ = nowTick;
+                    if (wallDeltaMs - tickDeltaMs > 15000 || !self->kbHook_) {
+                        self->recoverAfterWake();
+                    }
+                    if (self->session_ == Session::Submitting && self->submittingSinceMs_ > 0 && nowTick - self->submittingSinceMs_ >= 90000) {
+                        self->cancelActive(true, false);
+                    }
+                    self->capture_.maybeIdleCooldown(nowTick - self->lastActivityMs_);
                     return 0;
                 }
                 break;
@@ -613,8 +703,14 @@ private:
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
 
+    HINSTANCE hInst_ = nullptr;
     HWND msgHwnd_ = nullptr;
     HHOOK kbHook_ = nullptr;
+    HMODULE wtsLib_ = nullptr;
+    bool wtsRegistered_ = false;
+    std::chrono::system_clock::time_point lastWallCheck_{};
+    uint64_t lastTickCheckMs_ = 0;
+    uint64_t submittingSinceMs_ = 0;
     Settings settings_;
     ParsedWinHotkey primaryHk_;
     ParsedWinHotkey secondaryHk_;
