@@ -231,3 +231,76 @@ test('cancelled inspections cannot change the next update or leave progress list
   assert.equal(checker.status().updateState, 'applied')
   checker.dispose()
 })
+
+test('tarball migration removes old bundle first and still installs registry version even after HMR dispose', async () => {
+  const calls = []
+  let checker
+  const pm = {
+    async listBundles() {
+      return [{
+        name: 'dsh-saylo',
+        installed: true,
+        enabled: true,
+        availability: 'profile',
+        source: 'https://github.com/baitouwuya/dsh-saylo/archive/refs/tags/v0.11.0.tar.gz',
+      }]
+    },
+    async removeBundle(name) {
+      calls.push({ method: 'removeBundle', name })
+      // Simulate Cordis HMR disposing the old plugin instance while removing it.
+      checker.dispose()
+      return { application: 'applied', changed: true }
+    },
+    async installBundle(spec, opts) {
+      calls.push({ method: 'installBundle', spec, opts })
+      return { application: 'applied', changed: true }
+    },
+  }
+  checker = createUpdateChecker({ get: k => (k === 'pluginManager' ? pm : undefined) }, () => ({ checkUpdates: true }), {
+    packageName: 'dsh-saylo',
+    currentVersion: '0.11.0',
+  })
+  await checker.applyUpdate('0.11.5')
+  await new Promise(r => setImmediate(r))
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls[0], { method: 'removeBundle', name: 'dsh-saylo' })
+  assert.equal(calls[1].method, 'installBundle')
+  assert.equal(calls[1].spec, 'dsh-saylo@0.11.5')
+  assert.equal(calls[1].opts.enabled, true)
+})
+
+test('tarball migration rolls back to previous tarball source when registry install fails', async () => {
+  const prevUrl = 'https://github.com/baitouwuya/dsh-saylo/archive/refs/tags/v0.11.0.tar.gz'
+  const calls = []
+  const pm = {
+    async listBundles() {
+      return [{ name: 'dsh-saylo', installed: true, enabled: true, availability: 'profile', source: prevUrl }]
+    },
+    async removeBundle(name) {
+      calls.push({ method: 'removeBundle', name })
+      return { application: 'applied', changed: true }
+    },
+    async installBundle(spec, opts) {
+      calls.push({ method: 'installBundle', spec, opts })
+      if (spec === 'dsh-saylo@0.11.5') {
+        return { application: 'failed', error: { diagnostic: 'network timeout' } }
+      }
+      return { application: 'applied', changed: true }
+    },
+  }
+  const checker = createUpdateChecker({ get: k => (k === 'pluginManager' ? pm : undefined) }, () => ({ checkUpdates: true }), {
+    packageName: 'dsh-saylo',
+    currentVersion: '0.11.0',
+  })
+  await checker.applyUpdate('0.11.5')
+  await new Promise(r => setImmediate(r))
+  assert.deepEqual(calls.map(c => `${c.method}:${c.name ?? c.spec}`), [
+    'removeBundle:dsh-saylo',
+    'installBundle:dsh-saylo@0.11.5',
+    `installBundle:${prevUrl}`,
+  ])
+  assert.equal(checker.status().updateState, 'error')
+  assert.match(checker.status().updateError, /network timeout/)
+  assert.match(checker.status().updateError, /已自动回滚至原版本/)
+  checker.dispose()
+})

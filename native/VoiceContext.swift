@@ -200,22 +200,32 @@ private func recognizeWindow(_ id: CGWindowID, pid: pid_t) async -> [String] {
         guard let window = content.windows.first(where: { $0.windowID == id && $0.owningApplication?.processID == pid }),
               !Task.isCancelled else { return [] }
         let config = SCStreamConfiguration()
-        config.width = Int(window.frame.width)
-        config.height = Int(window.frame.height)
+        // Capture at up to 2x scale (capped at 2400px) so Retina CJK characters stay crisp for Vision OCR.
+        let scale = min(2.0, 2400.0 / max(1.0, max(window.frame.width, window.frame.height)))
+        config.width = max(1, Int(window.frame.width * scale))
+        config.height = max(1, Int(window.frame.height * scale))
         let image = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: window),
                                                                configuration: config)
         guard !Task.isCancelled else { return [] }
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .fast
+        request.recognitionLevel = .accurate
         request.recognitionLanguages = ["zh-Hans", "en-US"]
-        request.usesLanguageCorrection = false
+        request.usesLanguageCorrection = true
         try VNImageRequestHandler(cgImage: image).perform([request])
+        // Prioritize the main/lower viewport (active chat/editor area) over left sidebars & top tabs.
+        // Vision boundingBox has origin at bottom-left: smaller origin.y means lower in the window.
+        let observations = (request.results ?? []).sorted { lhs, rhs in
+            let lMain = lhs.boundingBox.origin.x >= 0.18
+            let rMain = rhs.boundingBox.origin.x >= 0.18
+            if lMain != rMain { return lMain }
+            return lhs.boundingBox.origin.y < rhs.boundingBox.origin.y
+        }
         var lines: [String] = []
-        for observation in request.results ?? [] {
+        for observation in observations {
             guard let text = observation.topCandidates(1).first?.string else { continue }
-            let line = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60))
+            let line = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
             if !line.isEmpty && !lines.contains(line) { lines.append(line) }
-            if lines.count == 24 { break }
+            if lines.count == 32 { break }
         }
         return lines
     } catch { return [] }
